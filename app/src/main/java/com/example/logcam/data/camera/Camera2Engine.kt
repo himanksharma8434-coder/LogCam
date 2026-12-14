@@ -1,0 +1,1481 @@
+package com.example.logcam.data.camera
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import androidx.core.content.ContextCompat
+import com.example.logcam.core.error.AppFailure
+import com.example.logcam.data.recording.InsufficientStorageException
+import com.example.logcam.data.recording.RecordingMath
+import com.example.logcam.data.recording.VideoRecordingPipeline
+import com.example.logcam.domain.model.CameraCapabilities
+import com.example.logcam.domain.model.CameraFacing
+import com.example.logcam.domain.model.CameraLifecycleState
+import com.example.logcam.domain.model.CameraSettings
+import com.example.logcam.domain.model.CaptureTelemetry
+import com.example.logcam.domain.model.ExposureMode
+import com.example.logcam.domain.model.FocusMode
+import com.example.logcam.domain.model.ManualControls
+import com.example.logcam.domain.model.RecordingPhase
+import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.VideoProfileKey
+import com.example.logcam.domain.model.WhiteBalanceMode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executor
+
+/**
+ * Owns Camera2 device/session lifecycle and executes all camera and recording setup
+ * off the main thread on a dedicated HandlerThread.
+ */
+class Camera2Engine(
+    private val context: Context,
+) {
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val cameraThread = HandlerThread("LogCamCameraThread").apply { start() }
+    private val cameraHandler = Handler(cameraThread.looper)
+    private val cameraExecutor = Executor { command -> cameraHandler.post(command) }
+
+    private val _lifecycleState = MutableStateFlow(CameraLifecycleState.IDLE)
+    val lifecycleState: StateFlow<CameraLifecycleState> = _lifecycleState.asStateFlow()
+
+    private val _availableCameras = MutableStateFlow<List<CameraCapabilities>>(emptyList())
+    val availableCameras: StateFlow<List<CameraCapabilities>> = _availableCameras.asStateFlow()
+
+    private val _activeCapabilities = MutableStateFlow<CameraCapabilities?>(null)
+    val activeCapabilities: StateFlow<CameraCapabilities?> = _activeCapabilities.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(CaptureTelemetry())
+    val telemetry: StateFlow<CaptureTelemetry> = _telemetry.asStateFlow()
+
+    private val _failure = MutableStateFlow<AppFailure?>(null)
+    val failure: StateFlow<AppFailure?> = _failure.asStateFlow()
+
+    private val _appliedManualControls = MutableStateFlow(ManualControls())
+    val appliedManualControls: StateFlow<ManualControls> = _appliedManualControls.asStateFlow()
+
+    private val _recordingStatus = MutableStateFlow(RecordingStatus())
+    val recordingStatus: StateFlow<RecordingStatus> = _recordingStatus.asStateFlow()
+
+    private val _appliedZoomRatio = MutableStateFlow(ZoomHelper.ZOOM_1X)
+    val appliedZoomRatio: StateFlow<Float> = _appliedZoomRatio.asStateFlow()
+
+    private val _usingOpticalTelephotoLens = MutableStateFlow(false)
+    val usingOpticalTelephotoLens: StateFlow<Boolean> = _usingOpticalTelephotoLens.asStateFlow()
+
+    // Camera-thread owned state.
+    private var discoveredCameras: List<InternalCameraInfo> = emptyList()
+    private var activePrimaryInfo: InternalCameraInfo? = null
+    private var activeCameraInfo: InternalCameraInfo? = null
+    private var attachedSurfaceTexture: SurfaceTexture? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var active = false
+    private var disposed = false
+    private var openGeneration = 0L
+
+    private var requestedFacing = CameraFacing.BACK
+    private var logEnabled = true
+    private var logStrength = LogCurve.DEFAULT_STRENGTH
+    private var preferredVideoProfile = VideoProfileKey.UHD_4K_30
+    private var manualConfig = ManualControls()
+    private var activeAfRegion: MeteringRectangle? = null
+    private var targetZoomRatio = ZoomHelper.ZOOM_1X
+    private var currentZoomRatio = ZoomHelper.ZOOM_1X
+    private var activeDiscreteTeleMode = false
+    private var zoomAnimStartRatio = ZoomHelper.ZOOM_1X
+    private var zoomAnimEndRatio = ZoomHelper.ZOOM_1X
+    private var zoomAnimStartElapsedMs = 0L
+    private var zoomAnimRunnable: Runnable? = null
+    private var zoomChaseTarget = ZoomHelper.ZOOM_1X
+    private var zoomChaseRunnable: Runnable? = null
+
+    private var recordingPipeline: VideoRecordingPipeline? = null
+    private var encoderSurface: Surface? = null
+    private var recordingStartElapsedMs: Long = 0L
+    private var droppedFrameCount: Int = 0
+    private var activeRecordFps: Int = 30
+
+    private var lastReportedIso: Int? = null
+    private var lastReportedExposureNs: Long? = null
+    private var lastReportedFocusDistance: Float? = null
+    private var lastColorTransform: ColorSpaceTransform? = null
+    private var lastTelemetryEmitElapsedMs: Long = 0L
+
+    private val recordingTicker = object : Runnable {
+        override fun run() {
+            if (disposed || _recordingStatus.value.phase != RecordingPhase.RECORDING) return
+            val elapsed = (SystemClock.elapsedRealtime() - recordingStartElapsedMs).coerceAtLeast(0L)
+            _recordingStatus.value = _recordingStatus.value.copy(
+                elapsedMs = elapsed,
+                droppedFrames = droppedFrameCount,
+            )
+            cameraHandler.postDelayed(this, 250L)
+        }
+    }
+
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            if (session !== captureSession || disposed) return
+
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val focusDist = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            val colorTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            val colorGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+
+            if (iso != null) lastReportedIso = iso
+            if (exposureNs != null) lastReportedExposureNs = exposureNs
+            if (focusDist != null) lastReportedFocusDistance = focusDist
+            if (colorTransform != null && manualConfig.awbMode != WhiteBalanceMode.MANUAL) {
+                lastColorTransform = colorTransform
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                activeCameraInfo?.publicCapabilities?.isLogicalMultiCamera == true
+            ) {
+                val physicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                val primaryId = activeCameraInfo?.publicCapabilities?.cameraId
+                if (physicalId != null && primaryId != null) {
+                    _usingOpticalTelephotoLens.value = physicalId != primaryId && currentZoomRatio >= 1.6f
+                }
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTelemetryEmitElapsedMs >= 160L) {
+                lastTelemetryEmitElapsedMs = now
+                val kelvinEstimate = when {
+                    manualConfig.awbMode == WhiteBalanceMode.MANUAL -> manualConfig.wbKelvin
+                    colorGains != null -> WhiteBalanceHelper.estimateKelvinFromGains(
+                        colorGains.red,
+                        colorGains.greenEven,
+                        colorGains.blue,
+                    )
+                    else -> null
+                }
+                _telemetry.value = CaptureTelemetry(
+                    iso = iso,
+                    exposureTimeNs = exposureNs,
+                    focusDistance = focusDist,
+                    aeState = mapAeState(result.get(CaptureResult.CONTROL_AE_STATE)),
+                    awbState = mapAwbState(result.get(CaptureResult.CONTROL_AWB_STATE)),
+                    afState = mapAfState(result.get(CaptureResult.CONTROL_AF_STATE)),
+                    kelvinEstimate = kelvinEstimate,
+                )
+            }
+        }
+
+        override fun onCaptureBufferLost(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            target: Surface,
+            frameNumber: Long,
+        ) {
+            if (session === captureSession && target === encoderSurface) {
+                droppedFrameCount++
+            }
+        }
+    }
+
+    fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings) {
+        cameraHandler.post {
+            if (disposed) return@post
+            attachedSurfaceTexture = surfaceTexture
+            requestedFacing = settings.facing
+            logEnabled = settings.logEnabled
+            logStrength = settings.logStrength.coerceIn(0f, 1f)
+            targetZoomRatio = settings.zoomRatio
+            cancelZoomAnimationLocked()
+            preferredVideoProfile = settings.preferredVideoProfile
+            manualConfig = settings.manualControls
+            activeAfRegion = null
+            active = true
+            _failure.value = null
+            openSelectedCameraLocked(allowFallbackFacing = true)
+        }
+    }
+
+    fun detachSurface() {
+        cameraHandler.post {
+            if (disposed) return@post
+            stopRecordingLocked(reopenPreview = false, failureOverride = null)
+            active = false
+            openGeneration++
+            attachedSurfaceTexture = null
+            closeCameraResourcesLocked()
+            _lifecycleState.value = CameraLifecycleState.PAUSED
+        }
+    }
+
+    fun switchCamera(facing: CameraFacing) {
+        cameraHandler.post {
+            if (disposed) return@post
+            if (recordingPipeline != null || _recordingStatus.value.phase != RecordingPhase.IDLE) {
+                _failure.value = AppFailure("RECORDING_LOCKED", "Cannot switch cameras while recording.")
+                return@post
+            }
+            if (attachedSurfaceTexture == null) {
+                _failure.value = AppFailure("NO_SURFACE", "Preview surface is not ready yet.")
+                return@post
+            }
+            requestedFacing = facing
+            targetZoomRatio = ZoomHelper.ZOOM_1X
+            currentZoomRatio = ZoomHelper.ZOOM_1X
+            activeDiscreteTeleMode = false
+            cancelZoomAnimationLocked()
+            _appliedZoomRatio.value = ZoomHelper.ZOOM_1X
+            _usingOpticalTelephotoLens.value = false
+            activeAfRegion = null
+            lastReportedIso = null
+            lastReportedExposureNs = null
+            lastReportedFocusDistance = null
+            lastColorTransform = null
+            _failure.value = null
+            active = true
+            openSelectedCameraLocked(allowFallbackFacing = false)
+        }
+    }
+
+    fun updateLogSettings(enabled: Boolean, strength: Float) {
+        cameraHandler.post {
+            if (disposed) return@post
+            if (recordingPipeline != null || _recordingStatus.value.phase != RecordingPhase.IDLE) {
+                _failure.value = AppFailure("RECORDING_LOCKED", "Log curve strength is locked while recording.")
+                return@post
+            }
+            val info = activeCameraInfo
+            if (enabled && info != null && !info.publicCapabilities.supportsToneCurve) {
+                _failure.value = AppFailure(
+                    "TONEMAP_UNSUPPORTED",
+                    "Camera ${info.publicCapabilities.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
+                )
+                return@post
+            }
+            logEnabled = enabled
+            logStrength = strength.coerceIn(0f, 1f)
+            _failure.value = null
+            try {
+                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+            } catch (e: Exception) {
+                _failure.value = AppFailure(
+                    "APPLY_SETTINGS_FAILED",
+                    e.message ?: "Failed to update tone curve.",
+                )
+            }
+        }
+    }
+
+    fun setZoomRatio(zoomRatio: Float, animate: Boolean = true) {
+        cameraHandler.post {
+            if (disposed || !active) {
+                targetZoomRatio = zoomRatio
+                return@post
+            }
+            val primaryInfo = activePrimaryInfo ?: activeCameraInfo ?: return@post
+            val primaryCaps = primaryInfo.publicCapabilities
+            val isRecording = recordingPipeline != null || _recordingStatus.value.phase != RecordingPhase.IDLE
+            val discreteTele = primaryInfo.opticalTelephotoInfo
+            val maxAllowedZoom = if (!isRecording && discreteTele != null) {
+                primaryCaps.maxManualZoomRatio
+            } else if (activeDiscreteTeleMode) {
+                minOf(primaryCaps.maxManualZoomRatio, (activeCameraInfo?.publicCapabilities?.maxZoomRatio ?: 1f) * ZoomHelper.ZOOM_2X)
+            } else {
+                primaryCaps.maxManualZoomRatio
+            }
+            val clampedTarget = ZoomHelper.clampZoomRatio(zoomRatio, primaryCaps.minZoomRatio..maxAllowedZoom)
+            targetZoomRatio = clampedTarget
+
+            // If an accessible physical non-SYSTEM_CAMERA telephoto lens exists and we are not recording,
+            // switch between the primary wide camera and discrete telephoto lens when crossing 2x.
+            if (!isRecording && discreteTele != null) {
+                val wantDiscreteTele = clampedTarget >= 1.95f
+                if (wantDiscreteTele != activeDiscreteTeleMode) {
+                    cancelZoomAnimationLocked()
+                    activeAfRegion = null
+                    Log.d(TAG, "switching accessible physical lens discreteTele=$wantDiscreteTele target=${clampedTarget}x")
+                    openSelectedCameraLocked(allowFallbackFacing = false)
+                    return@post
+                }
+            }
+
+            startZoomAnimationLocked(target = clampedTarget, animate = animate)
+        }
+    }
+
+    fun updateManualControls(controls: ManualControls) {
+        cameraHandler.post {
+            if (disposed) return@post
+            val info = activeCameraInfo
+            if (info == null) {
+                manualConfig = controls
+                _appliedManualControls.value = controls
+                return@post
+            }
+            val caps = info.publicCapabilities
+            val validationError = validateManualControls(controls, caps)
+            if (validationError != null) {
+                _failure.value = validationError
+                return@post
+            }
+            if (controls.afMode != FocusMode.AUTO) {
+                activeAfRegion = null
+            }
+            val normalized = normalizeConfigForCamera(controls, caps, seedFromMetered = true)
+            manualConfig = normalized
+            _appliedManualControls.value = normalized
+            _failure.value = null
+            try {
+                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+            } catch (e: Exception) {
+                _failure.value = AppFailure(
+                    "APPLY_MANUAL_FAILED",
+                    e.message ?: "Failed to apply manual controls.",
+                )
+            }
+        }
+    }
+
+    fun triggerTapToFocus(normX: Float, normY: Float, displayRotationDegrees: Int) {
+        cameraHandler.post {
+            if (disposed || !active) return@post
+            if (manualConfig.afMode != FocusMode.AUTO) return@post
+            val info = activeCameraInfo ?: return@post
+            val caps = info.publicCapabilities
+            if (!caps.supportsTapToFocus) return@post
+            val bounds = caps.activeArrayBounds ?: return@post
+
+            val session = captureSession ?: return@post
+            val device = cameraDevice ?: return@post
+            val targetPreview = previewSurface ?: return@post
+
+            val effectiveBounds = ZoomHelper.computeEffectiveAfBounds(
+                activeArray = bounds,
+                zoomRatio = if (activeDiscreteTeleMode) {
+                    (currentZoomRatio / ZoomHelper.ZOOM_2X).coerceAtLeast(ZoomHelper.ZOOM_1X)
+                } else {
+                    currentZoomRatio
+                },
+                usesControlZoomRatio = caps.usesControlZoomRatio,
+            )
+            val box = MeteringGeometry.computeAfMeteringBox(
+                normX = normX,
+                normY = normY,
+                bounds = effectiveBounds,
+                sensorOrientation = caps.sensorOrientation,
+                displayRotationDegrees = displayRotationDegrees,
+                isFrontCamera = caps.facing == CameraFacing.FRONT,
+            )
+            activeAfRegion = box.toMeteringRectangle()
+
+            try {
+                val includeEncoder = encoderSurface != null
+                val triggerBuilder = buildCaptureRequestBuilder(
+                    device = device,
+                    info = info,
+                    targetPreview = targetPreview,
+                    includeEncoder = includeEncoder,
+                )
+                triggerBuilder.set(
+                    CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_START,
+                )
+                session.capture(triggerBuilder.build(), captureCallback, cameraHandler)
+                applyPreviewRequestLocked(includeEncoder = includeEncoder)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun updateVideoProfile(profile: VideoProfileKey) {
+        cameraHandler.post {
+            if (disposed) return@post
+            if (recordingPipeline != null || _recordingStatus.value.phase != RecordingPhase.IDLE) {
+                _failure.value = AppFailure("RECORDING_LOCKED", "Video resolution and FPS are locked while recording.")
+                return@post
+            }
+            val info = activeCameraInfo
+            if (info != null && info.publicCapabilities.profileFor(profile.width, profile.height, profile.fps) == null) {
+                _failure.value = AppFailure(
+                    "VIDEO_PROFILE_UNSUPPORTED",
+                    "Requested ${profile.width}x${profile.height} @ ${profile.fps} fps is not supported on camera ${info.publicCapabilities.cameraId}.",
+                )
+                return@post
+            }
+            preferredVideoProfile = profile
+            _failure.value = null
+        }
+    }
+
+    fun startRecording(displayRotationDegrees: Int) {
+        cameraHandler.post {
+            if (disposed) return@post
+            if (_recordingStatus.value.phase != RecordingPhase.IDLE || recordingPipeline != null) {
+                return@post
+            }
+            val device = cameraDevice
+            val preview = previewSurface
+            val info = activeCameraInfo
+            if (!active || device == null || preview == null || info == null) {
+                _failure.value = AppFailure("NOT_READY", "Camera preview must be active before recording.")
+                return@post
+            }
+            if (!hasAudioPermission()) {
+                _failure.value = AppFailure(
+                    "AUDIO_PERMISSION_DENIED",
+                    "Microphone permission is required to record audio.",
+                )
+                return@post
+            }
+
+            val caps = info.publicCapabilities
+            val profile = caps.resolveVideoProfile(preferredVideoProfile)
+            if (profile == null) {
+                _failure.value = AppFailure(
+                    "VIDEO_PROFILE_UNSUPPORTED",
+                    "Camera ${caps.cameraId} or HEVC encoder does not support any configured video profile.",
+                )
+                return@post
+            }
+            val audioCap = caps.audioCapability
+            if (audioCap == null) {
+                _failure.value = AppFailure(
+                    "AUDIO_ENCODER_UNSUPPORTED",
+                    "Device does not expose a 48 kHz AAC encoder.",
+                )
+                return@post
+            }
+
+            _failure.value = null
+            _recordingStatus.value = _recordingStatus.value.copy(
+                phase = RecordingPhase.STARTING,
+                elapsedMs = 0L,
+                droppedFrames = 0,
+            )
+
+            val orientationHint = RecordingMath.computeMuxerOrientationHint(
+                sensorOrientation = caps.sensorOrientation,
+                displayRotationDegrees = displayRotationDegrees,
+                facing = caps.facing,
+            )
+
+            val pipeline = VideoRecordingPipeline(
+                context = context,
+                videoProfile = profile,
+                audioCapability = audioCap,
+                timestampSourceRealtime = caps.timestampSourceRealtime,
+                orientationHintDegrees = orientationHint,
+                onStorageLow = { msg ->
+                    cameraHandler.post {
+                        stopRecordingLocked(
+                            reopenPreview = active && cameraDevice != null,
+                            failureOverride = AppFailure("STORAGE_LOW", msg),
+                        )
+                    }
+                },
+                onPipelineError = { code, msg ->
+                    cameraHandler.post {
+                        stopRecordingLocked(
+                            reopenPreview = active && cameraDevice != null,
+                            failureOverride = AppFailure(code, msg),
+                        )
+                    }
+                },
+            )
+
+            val encSurface = try {
+                pipeline.prepare()
+            } catch (e: InsufficientStorageException) {
+                _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                _failure.value = AppFailure("LOW_STORAGE", e.message ?: "Insufficient storage.")
+                return@post
+            } catch (e: SecurityException) {
+                _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                _failure.value = AppFailure("AUDIO_PERMISSION_DENIED", e.message ?: "Microphone permission denied.")
+                return@post
+            } catch (e: Exception) {
+                _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                _failure.value = AppFailure(
+                    "RECORD_INIT_FAILED",
+                    e.message ?: "Failed to initialize HEVC/AAC recording pipeline.",
+                )
+                return@post
+            }
+
+            recordingPipeline = pipeline
+            encoderSurface = encSurface
+            activeRecordFps = profile.fps
+            droppedFrameCount = 0
+
+            val generation = openGeneration
+            recreateCaptureSessionLocked(
+                device = device,
+                info = info,
+                targets = listOf(preview, encSurface),
+                generation = generation,
+                onReady = {
+                    if (recordingPipeline !== pipeline || !active || disposed) {
+                        pipeline.releaseOnFailure()
+                        recordingPipeline = null
+                        encoderSurface = null
+                        _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                        return@recreateCaptureSessionLocked
+                    }
+                    try {
+                        pipeline.startEncoding()
+                        applyPreviewRequestLocked(includeEncoder = true)
+                        recordingStartElapsedMs = SystemClock.elapsedRealtime()
+                        _recordingStatus.value = RecordingStatus(
+                            phase = RecordingPhase.RECORDING,
+                            elapsedMs = 0L,
+                            droppedFrames = 0,
+                        )
+                        cameraHandler.removeCallbacks(recordingTicker)
+                        cameraHandler.postDelayed(recordingTicker, 250L)
+                    } catch (e: Exception) {
+                        stopRecordingLocked(
+                            reopenPreview = active && cameraDevice != null,
+                            failureOverride = AppFailure(
+                                "RECORD_START_FAILED",
+                                e.message ?: "Failed to start recording request.",
+                            ),
+                        )
+                    }
+                },
+                onFailed = { code, msg ->
+                    pipeline.releaseOnFailure()
+                    recordingPipeline = null
+                    encoderSurface = null
+                    _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                    _failure.value = AppFailure(code, msg)
+                    if (active && cameraDevice === device && previewSurface != null) {
+                        recreateCaptureSessionLocked(
+                            device = device,
+                            info = info,
+                            targets = listOf(preview),
+                            generation = openGeneration,
+                            onReady = { applyPreviewRequestLocked(includeEncoder = false) },
+                            onFailed = { _, _ -> },
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun stopRecording() {
+        cameraHandler.post {
+            if (disposed) return@post
+            stopRecordingLocked(
+                reopenPreview = active && cameraDevice != null && previewSurface != null,
+                failureOverride = null,
+            )
+        }
+    }
+
+    fun clearFailure() {
+        cameraHandler.post {
+            _failure.value = null
+        }
+    }
+
+    fun pause() {
+        cameraHandler.post {
+            if (disposed) return@post
+            stopRecordingLocked(reopenPreview = false, failureOverride = null)
+            val wasActive = active || cameraDevice != null || captureSession != null
+            active = false
+            openGeneration++
+            closeCameraResourcesLocked()
+            if (wasActive) {
+                _lifecycleState.value = CameraLifecycleState.PAUSED
+            }
+        }
+    }
+
+    fun resume(settings: CameraSettings) {
+        cameraHandler.post {
+            if (disposed) return@post
+            val surface = attachedSurfaceTexture ?: return@post
+            if (active && cameraDevice != null && captureSession != null) {
+                return@post
+            }
+            requestedFacing = settings.facing
+            logEnabled = settings.logEnabled
+            logStrength = settings.logStrength.coerceIn(0f, 1f)
+            targetZoomRatio = settings.zoomRatio
+            cancelZoomAnimationLocked()
+            preferredVideoProfile = settings.preferredVideoProfile
+            manualConfig = settings.manualControls
+            active = true
+            _failure.value = null
+            attachedSurfaceTexture = surface
+            openSelectedCameraLocked(allowFallbackFacing = true)
+        }
+    }
+
+    fun release() {
+        cameraHandler.post {
+            if (disposed) return@post
+            disposed = true
+            stopRecordingLocked(reopenPreview = false, failureOverride = null)
+            active = false
+            openGeneration++
+            attachedSurfaceTexture = null
+            closeCameraResourcesLocked()
+            _lifecycleState.value = CameraLifecycleState.IDLE
+            cameraThread.quitSafely()
+        }
+    }
+
+    private fun stopRecordingLocked(
+        reopenPreview: Boolean,
+        failureOverride: AppFailure?,
+    ) {
+        val pipeline = recordingPipeline ?: return
+        cameraHandler.removeCallbacks(recordingTicker)
+        _recordingStatus.value = _recordingStatus.value.copy(phase = RecordingPhase.STOPPING)
+        encoderSurface = null
+
+        try {
+            if (cameraDevice != null && captureSession != null && previewSurface != null) {
+                applyPreviewRequestLocked(includeEncoder = false)
+            }
+        } catch (_: Exception) {
+        }
+
+        val savedName = pipeline.stopAndFinalize()
+        recordingPipeline = null
+
+        _recordingStatus.value = RecordingStatus(
+            phase = RecordingPhase.IDLE,
+            elapsedMs = 0L,
+            droppedFrames = 0,
+            lastSavedDisplayName = savedName,
+        )
+
+        if (failureOverride != null) {
+            _failure.value = if (savedName != null && failureOverride.code == "STORAGE_LOW") {
+                AppFailure(
+                    failureOverride.code,
+                    "${failureOverride.message} Clip saved safely as $savedName.",
+                )
+            } else {
+                failureOverride
+            }
+        }
+
+        val device = cameraDevice
+        val preview = previewSurface
+        val info = activeCameraInfo
+        if (reopenPreview && !disposed && active && device != null && preview != null && info != null) {
+            recreateCaptureSessionLocked(
+                device = device,
+                info = info,
+                targets = listOf(preview),
+                generation = openGeneration,
+                onReady = {
+                    try {
+                        applyPreviewRequestLocked(includeEncoder = false)
+                    } catch (e: Exception) {
+                        _failure.value = AppFailure(
+                            "PREVIEW_RESTORE_FAILED",
+                            e.message ?: "Failed to restore preview after recording.",
+                        )
+                    }
+                },
+                onFailed = { code, msg ->
+                    _failure.value = AppFailure(code, msg)
+                },
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openSelectedCameraLocked(allowFallbackFacing: Boolean) {
+        val surfaceTexture = attachedSurfaceTexture ?: return
+        if (!hasCameraPermission()) {
+            _lifecycleState.value = CameraLifecycleState.ERROR
+            _failure.value = AppFailure("PERMISSION_DENIED", "Camera permission is required.")
+            return
+        }
+
+        closeCameraResourcesLocked()
+        val generation = ++openGeneration
+
+        try {
+            val cameras = CameraCapabilitiesInspector.discoverMainCameras(cameraManager)
+            discoveredCameras = cameras
+            _availableCameras.value = cameras.map { it.publicCapabilities }
+
+            if (cameras.isEmpty()) {
+                _lifecycleState.value = CameraLifecycleState.ERROR
+                _failure.value = AppFailure(
+                    "CAMERA_UNAVAILABLE",
+                    "No compatible main back or front camera found on this device.",
+                )
+                return
+            }
+
+            val selected = cameras.firstOrNull { it.publicCapabilities.facing == requestedFacing }
+                ?: if (allowFallbackFacing) cameras.first() else null
+
+            if (selected == null) {
+                _lifecycleState.value = CameraLifecycleState.ERROR
+                _failure.value = AppFailure(
+                    "CAMERA_UNAVAILABLE",
+                    "Requested ${requestedFacing.wireValue} camera is not available.",
+                )
+                return
+            }
+
+            val primaryCaps = selected.publicCapabilities
+            val teleCandidate = selected.opticalTelephotoInfo
+            val useDiscreteTele = teleCandidate != null && targetZoomRatio >= 1.95f
+            val openTarget = if (useDiscreteTele) teleCandidate!! else selected
+            val openCaps = openTarget.publicCapabilities
+
+            if (logEnabled && !openCaps.supportsToneCurve) {
+                _lifecycleState.value = CameraLifecycleState.ERROR
+                _failure.value = AppFailure(
+                    "TONEMAP_UNSUPPORTED",
+                    "Camera ${openCaps.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
+                )
+                return
+            }
+
+            activePrimaryInfo = selected
+            activeCameraInfo = openTarget
+            activeDiscreteTeleMode = useDiscreteTele
+            val exposedCapabilities = if (useDiscreteTele) {
+                openCaps.copy(
+                    zoomRatioRange = primaryCaps.zoomRatioRange,
+                    opticalTelephotoCameraId = primaryCaps.opticalTelephotoCameraId,
+                    opticalTelephotoFocalLengthMm = primaryCaps.opticalTelephotoFocalLengthMm,
+                )
+            } else {
+                primaryCaps
+            }
+            _activeCapabilities.value = exposedCapabilities
+            requestedFacing = primaryCaps.facing
+
+            if (useDiscreteTele) {
+                val teleMax = minOf(primaryCaps.maxManualZoomRatio, openCaps.maxZoomRatio * ZoomHelper.ZOOM_2X)
+                val resolvedTotal = ZoomHelper.clampZoomRatio(targetZoomRatio, ZoomHelper.ZOOM_2X..teleMax)
+                targetZoomRatio = resolvedTotal
+                currentZoomRatio = resolvedTotal
+                _appliedZoomRatio.value = resolvedTotal
+                _usingOpticalTelephotoLens.value = true
+            } else {
+                val resolvedZoom = ZoomHelper.clampZoomRatio(targetZoomRatio, openCaps.minZoomRatio..openCaps.maxManualZoomRatio)
+                targetZoomRatio = resolvedZoom
+                currentZoomRatio = resolvedZoom
+                _appliedZoomRatio.value = resolvedZoom
+                _usingOpticalTelephotoLens.value = false
+            }
+
+            Log.d(
+                TAG,
+                "openCamera id=${openCaps.cameraId} facing=${primaryCaps.facing} " +
+                    "focal=${openCaps.focalLengthMm}mm zoomRange=${primaryCaps.zoomRatioRange} " +
+                    "controlZoom=${openCaps.usesControlZoomRatio} logicalMultiCam=${openCaps.isLogicalMultiCamera} " +
+                    "physCount=${openCaps.physicalLensCount} opticalTeleId=${primaryCaps.opticalTelephotoCameraId} " +
+                    "activeZoom=$currentZoomRatio discreteTele=$activeDiscreteTeleMode",
+            )
+
+            val normalized = normalizeConfigForCamera(manualConfig, openCaps, seedFromMetered = false)
+            manualConfig = normalized
+            _appliedManualControls.value = normalized
+
+            _lifecycleState.value = CameraLifecycleState.OPENING
+
+            surfaceTexture.setDefaultBufferSize(openCaps.previewSize.width, openCaps.previewSize.height)
+            val targetSurface = Surface(surfaceTexture).also { previewSurface = it }
+
+            cameraManager.openCamera(
+                openCaps.cameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (!active || disposed || generation != openGeneration) {
+                            device.close()
+                            return
+                        }
+                        cameraDevice = device
+                        recreateCaptureSessionLocked(
+                            device = device,
+                            info = openTarget,
+                            targets = listOf(targetSurface),
+                            generation = generation,
+                            onReady = {
+                                try {
+                                    applyPreviewRequestLocked(includeEncoder = false)
+                                    _failure.value = null
+                                    _lifecycleState.value = CameraLifecycleState.READY
+                                } catch (e: Exception) {
+                                    _lifecycleState.value = CameraLifecycleState.ERROR
+                                    _failure.value = AppFailure(
+                                        "SESSION_CONFIG_FAILED",
+                                        e.message ?: "Failed to start repeating request.",
+                                    )
+                                }
+                            },
+                            onFailed = { code, msg ->
+                                _lifecycleState.value = CameraLifecycleState.ERROR
+                                _failure.value = AppFailure(code, msg)
+                            },
+                        )
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) {
+                        val isCurrent = cameraDevice === device || generation == openGeneration
+                        if (isCurrent) {
+                            stopRecordingLocked(
+                                reopenPreview = false,
+                                failureOverride = null,
+                            )
+                        }
+                        device.close()
+                        if (isCurrent) {
+                            cancelZoomAnimationLocked()
+                            cameraDevice = null
+                            captureSession = null
+                            previewSurface?.release()
+                            previewSurface = null
+                            _lifecycleState.value = CameraLifecycleState.DISCONNECTED
+                            _failure.value = AppFailure(
+                                "CAMERA_DISCONNECTED",
+                                "Camera ${openCaps.cameraId} disconnected.",
+                            )
+                        }
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        val isCurrent = cameraDevice === device || generation == openGeneration
+                        if (isCurrent) {
+                            stopRecordingLocked(
+                                reopenPreview = false,
+                                failureOverride = null,
+                            )
+                        }
+                        device.close()
+                        if (isCurrent) {
+                            cancelZoomAnimationLocked()
+                            cameraDevice = null
+                            captureSession = null
+                            previewSurface?.release()
+                            previewSurface = null
+                            _lifecycleState.value = CameraLifecycleState.ERROR
+                            _failure.value = AppFailure(
+                                "CAMERA_ERROR",
+                                "Camera ${openCaps.cameraId} failed with Camera2 error $error.",
+                            )
+                        }
+                    }
+                },
+                cameraHandler,
+            )
+        } catch (e: CameraAccessException) {
+            _lifecycleState.value = CameraLifecycleState.ERROR
+            _failure.value = AppFailure(
+                "CAMERA_ACCESS_ERROR",
+                "Camera access error: ${e.message ?: e.reason}",
+            )
+        } catch (e: SecurityException) {
+            _lifecycleState.value = CameraLifecycleState.ERROR
+            _failure.value = AppFailure("PERMISSION_DENIED", "Camera permission denied.")
+        } catch (e: Exception) {
+            _lifecycleState.value = CameraLifecycleState.ERROR
+            _failure.value = AppFailure(
+                "CAMERA_OPEN_FAILED",
+                e.message ?: "Unexpected error opening camera.",
+            )
+        }
+    }
+
+    private fun recreateCaptureSessionLocked(
+        device: CameraDevice,
+        info: InternalCameraInfo,
+        targets: List<Surface>,
+        generation: Long,
+        onReady: () -> Unit,
+        onFailed: (String, String) -> Unit,
+    ) {
+        try {
+            captureSession?.stopRepeating()
+        } catch (_: Exception) {
+        }
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+
+        val caps = info.publicCapabilities
+        val stateCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (!active || disposed || cameraDevice !== device || generation != openGeneration) {
+                    try {
+                        session.close()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                captureSession = session
+                onReady()
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                onFailed(
+                    "SESSION_CONFIG_FAILED",
+                    "Capture session configuration failed for ${caps.previewSize.width}x${caps.previewSize.height}.",
+                )
+            }
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val outputConfigs = targets.map { OutputConfiguration(it) }
+                val config = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputConfigs,
+                    cameraExecutor,
+                    stateCallback,
+                )
+                device.createCaptureSession(config)
+            } else {
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(targets, stateCallback, cameraHandler)
+            }
+        } catch (e: Exception) {
+            onFailed(
+                "SESSION_CONFIG_FAILED",
+                e.message ?: "Failed to create capture session.",
+            )
+        }
+    }
+
+    private fun buildCaptureRequestBuilder(
+        device: CameraDevice,
+        info: InternalCameraInfo,
+        targetPreview: Surface,
+        includeEncoder: Boolean,
+    ): CaptureRequest.Builder {
+        val caps = info.publicCapabilities
+        val targetEncoder = if (includeEncoder) encoderSurface else null
+        val template = if (targetEncoder != null) {
+            CameraDevice.TEMPLATE_RECORD
+        } else {
+            CameraDevice.TEMPLATE_PREVIEW
+        }
+
+        return device.createCaptureRequest(template).apply {
+            addTarget(targetPreview)
+            if (targetEncoder != null) {
+                addTarget(targetEncoder)
+            }
+            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+
+            if (caps.supportsEdgeOff) {
+                set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            }
+            if (caps.supportsNoiseReductionOff) {
+                set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+            }
+            if (caps.supportsVideoStabilizationOff) {
+                set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                )
+            }
+
+            applyExposureSettings(this, info, isRecordRequest = targetEncoder != null)
+            applyWhiteBalanceSettings(this, info)
+            applyFocusSettings(this, info)
+            applyToneCurveSettings(this, info)
+            applyZoomSettings(this, info)
+        }
+    }
+
+    private fun applyPreviewRequestLocked(includeEncoder: Boolean) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val targetPreview = previewSurface ?: return
+        val info = activeCameraInfo ?: return
+
+        val builder = buildCaptureRequestBuilder(device, info, targetPreview, includeEncoder)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
+    }
+
+    private fun applyExposureSettings(
+        builder: CaptureRequest.Builder,
+        info: InternalCameraInfo,
+        isRecordRequest: Boolean,
+    ) {
+        val caps = info.publicCapabilities
+        val fps = if (isRecordRequest) activeRecordFps else 30
+
+        if (manualConfig.aeMode == ExposureMode.MANUAL && caps.supportsManualExposure) {
+            val isoRange = caps.isoRange!!
+            val expRange = caps.exposureTimeRangeNs!!
+            val targetIso = (manualConfig.iso ?: lastReportedIso ?: ManualControls.DEFAULT_ISO)
+                .coerceIn(isoRange.first, isoRange.last)
+            val targetExp = manualConfig.exposureTimeNs.coerceIn(expRange.first, expRange.last)
+            val baseFrameNs = 1_000_000_000L / fps.toLong()
+            val maxFrameNs = caps.maxFrameDurationNs ?: Long.MAX_VALUE
+            val frameDurationNs = maxOf(baseFrameNs, targetExp).coerceAtMost(maxFrameNs)
+
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            if (caps.aeLockAvailable) {
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            }
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            if (caps.aeLockAvailable) {
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, manualConfig.aeMode == ExposureMode.LOCK)
+            }
+            caps.aeCompensationRange?.let { range ->
+                val clampedEv = manualConfig.evCompensationIndex.coerceIn(range.first, range.last)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
+            }
+            val fpsRange = if (isRecordRequest) {
+                info.recordFpsRangeFor(fps) ?: info.previewFpsRange
+            } else {
+                info.previewFpsRange
+            }
+            fpsRange?.let {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            }
+        }
+    }
+
+    private fun applyWhiteBalanceSettings(builder: CaptureRequest.Builder, info: InternalCameraInfo) {
+        val caps = info.publicCapabilities
+        if (manualConfig.awbMode == WhiteBalanceMode.MANUAL && caps.supportsManualWhiteBalance) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            if (caps.awbLockAvailable) {
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+            }
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_MODE,
+                CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX,
+            )
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_GAINS,
+                WhiteBalanceHelper.kelvinToGains(
+                    kelvin = manualConfig.wbKelvin,
+                    calibration = info.wbCalibration,
+                    tint = manualConfig.wbTint,
+                ).toRggbChannelVector(),
+            )
+            lastColorTransform?.let {
+                builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, it)
+            }
+            return
+        }
+
+        val awbConstant = when (manualConfig.awbMode) {
+            WhiteBalanceMode.DAYLIGHT -> CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT
+            WhiteBalanceMode.CLOUDY -> CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+            WhiteBalanceMode.SHADE -> CameraMetadata.CONTROL_AWB_MODE_SHADE
+            WhiteBalanceMode.INCANDESCENT -> CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT
+            WhiteBalanceMode.FLUORESCENT -> CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT
+            WhiteBalanceMode.WARM_FLUORESCENT -> CameraMetadata.CONTROL_AWB_MODE_WARM_FLUORESCENT
+            WhiteBalanceMode.TWILIGHT -> CameraMetadata.CONTROL_AWB_MODE_TWILIGHT
+            else -> CameraMetadata.CONTROL_AWB_MODE_AUTO
+        }
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, awbConstant)
+        if (caps.awbLockAvailable) {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, manualConfig.awbMode == WhiteBalanceMode.LOCK)
+        }
+        info.preferredStandardColorCorrectionMode?.let {
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, it)
+        }
+    }
+
+    private fun applyFocusSettings(builder: CaptureRequest.Builder, info: InternalCameraInfo) {
+        val caps = info.publicCapabilities
+        if (info.preferredAutoAfMode == null && !caps.supportsManualFocus) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            return
+        }
+        when (manualConfig.afMode) {
+            FocusMode.MANUAL, FocusMode.LOCK -> {
+                if (caps.supportsManualFocus) {
+                    val maxDist = caps.minimumFocusDistance ?: 0f
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    builder.set(
+                        CaptureRequest.LENS_FOCUS_DISTANCE,
+                        manualConfig.focusDistance.coerceIn(0f, maxDist),
+                    )
+                }
+            }
+
+            FocusMode.AUTO -> {
+                val autoMode = info.preferredAutoAfMode ?: CameraMetadata.CONTROL_AF_MODE_OFF
+                builder.set(CaptureRequest.CONTROL_AF_MODE, autoMode)
+                if (caps.maxAfRegions > 0) {
+                    activeAfRegion?.let {
+                        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyToneCurveSettings(builder: CaptureRequest.Builder, info: InternalCameraInfo) {
+        val caps = info.publicCapabilities
+        if (logEnabled) {
+            if (!caps.supportsToneCurve) {
+                throw IllegalStateException(
+                    "Camera ${caps.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
+                )
+            }
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+            builder.set(
+                CaptureRequest.TONEMAP_CURVE,
+                LogCurve.toTonemapCurve(logStrength, caps.maxCurvePoints),
+            )
+        } else {
+            val standardMode = when {
+                info.availableToneMapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY) ->
+                    CameraMetadata.TONEMAP_MODE_HIGH_QUALITY
+                info.availableToneMapModes.contains(CameraMetadata.TONEMAP_MODE_FAST) ->
+                    CameraMetadata.TONEMAP_MODE_FAST
+                else -> null
+            }
+            if (standardMode != null) {
+                builder.set(CaptureRequest.TONEMAP_MODE, standardMode)
+            }
+        }
+    }
+
+    private fun validateManualControls(
+        controls: ManualControls,
+        caps: CameraCapabilities,
+    ): AppFailure? {
+        if (controls.aeMode == ExposureMode.MANUAL && !caps.supportsManualExposure) {
+            return AppFailure(
+                "MANUAL_AE_UNSUPPORTED",
+                "Camera ${caps.cameraId} does not support manual ISO/shutter control.",
+            )
+        }
+        if (controls.aeMode == ExposureMode.LOCK && !caps.aeLockAvailable) {
+            return AppFailure(
+                "AE_LOCK_UNSUPPORTED",
+                "Camera ${caps.cameraId} does not support AE lock.",
+            )
+        }
+        if (!caps.availableWhiteBalanceModes.contains(controls.awbMode)) {
+            return AppFailure(
+                "WB_MODE_UNSUPPORTED",
+                "White balance mode ${controls.awbMode.label} is not supported on camera ${caps.cameraId}.",
+            )
+        }
+        if ((controls.afMode == FocusMode.MANUAL || controls.afMode == FocusMode.LOCK) &&
+            !caps.supportsManualFocus
+        ) {
+            return AppFailure(
+                "MANUAL_FOCUS_UNSUPPORTED",
+                "Camera ${caps.cameraId} has fixed focus and does not support manual/locked focus.",
+            )
+        }
+        return null
+    }
+
+    private fun normalizeConfigForCamera(
+        controls: ManualControls,
+        caps: CameraCapabilities,
+        seedFromMetered: Boolean,
+    ): ManualControls {
+        val aeMode = when (controls.aeMode) {
+            ExposureMode.MANUAL -> if (caps.supportsManualExposure) ExposureMode.MANUAL else ExposureMode.AUTO
+            ExposureMode.LOCK -> if (caps.aeLockAvailable) ExposureMode.LOCK else ExposureMode.AUTO
+            ExposureMode.AUTO -> ExposureMode.AUTO
+        }
+
+        val evRange = caps.aeCompensationRange
+        val clampedEv = if (evRange != null) {
+            controls.evCompensationIndex.coerceIn(evRange.first, evRange.last)
+        } else {
+            0
+        }
+
+        val isoRange = caps.isoRange
+        val expRange = caps.exposureTimeRangeNs
+
+        val enteringManualAe = seedFromMetered &&
+            aeMode == ExposureMode.MANUAL &&
+            manualConfig.aeMode != ExposureMode.MANUAL
+
+        val resolvedIso = when {
+            isoRange == null -> controls.iso
+            enteringManualAe ->
+                (controls.iso ?: lastReportedIso ?: ManualControls.DEFAULT_ISO)
+                    .coerceIn(isoRange.first, isoRange.last)
+            controls.iso != null -> controls.iso.coerceIn(isoRange.first, isoRange.last)
+            seedFromMetered && aeMode == ExposureMode.MANUAL ->
+                (lastReportedIso ?: ManualControls.DEFAULT_ISO).coerceIn(isoRange.first, isoRange.last)
+            else -> null
+        }
+
+        val resolvedExposureNs = if (expRange != null) {
+            controls.exposureTimeNs.coerceIn(expRange.first, expRange.last)
+        } else {
+            controls.exposureTimeNs
+        }
+
+        val awbMode = if (caps.availableWhiteBalanceModes.contains(controls.awbMode)) {
+            controls.awbMode
+        } else {
+            caps.availableWhiteBalanceModes.firstOrNull() ?: WhiteBalanceMode.AUTO
+        }
+
+        val afMode = when (controls.afMode) {
+            FocusMode.MANUAL -> if (caps.supportsManualFocus) FocusMode.MANUAL else FocusMode.AUTO
+            FocusMode.LOCK -> if (caps.supportsManualFocus) FocusMode.LOCK else FocusMode.AUTO
+            FocusMode.AUTO -> FocusMode.AUTO
+        }
+
+        val maxFocus = caps.minimumFocusDistance ?: 0f
+        val enteringLockedOrManualAf = seedFromMetered &&
+            afMode != FocusMode.AUTO &&
+            manualConfig.afMode == FocusMode.AUTO
+        val resolvedFocus = when {
+            maxFocus <= 0f -> 0f
+            enteringLockedOrManualAf && afMode == FocusMode.LOCK ->
+                (lastReportedFocusDistance ?: controls.focusDistance).coerceIn(0f, maxFocus)
+            enteringLockedOrManualAf && controls.focusDistance == 0f ->
+                (lastReportedFocusDistance ?: 0f).coerceIn(0f, maxFocus)
+            else -> controls.focusDistance.coerceIn(0f, maxFocus)
+        }
+
+        return ManualControls(
+            aeMode = aeMode,
+            evCompensationIndex = clampedEv,
+            iso = resolvedIso,
+            exposureTimeNs = resolvedExposureNs,
+            awbMode = awbMode,
+            wbKelvin = controls.wbKelvin.coerceIn(ManualControls.MIN_KELVIN, ManualControls.MAX_KELVIN),
+            wbTint = controls.wbTint.coerceIn(-1f, 1f),
+            afMode = afMode,
+            focusDistance = resolvedFocus,
+        )
+    }
+
+    private fun closeCameraResourcesLocked() {
+        cancelZoomAnimationLocked()
+        try {
+            captureSession?.stopRepeating()
+        } catch (_: Exception) {
+        }
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+
+        try {
+            cameraDevice?.close()
+        } catch (_: Exception) {
+        }
+        cameraDevice = null
+
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+        previewSurface = null
+    }
+
+    private fun mapAeState(state: Int?): String = when (state) {
+        CaptureResult.CONTROL_AE_STATE_CONVERGED -> "CONVERGED"
+        CaptureResult.CONTROL_AE_STATE_LOCKED -> "LOCKED"
+        CaptureResult.CONTROL_AE_STATE_SEARCHING,
+        CaptureResult.CONTROL_AE_STATE_PRECAPTURE -> "SEARCHING"
+        CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED -> "FLASH_REQUIRED"
+        else -> "INACTIVE"
+    }
+
+    private fun mapAwbState(state: Int?): String = when (state) {
+        CaptureResult.CONTROL_AWB_STATE_CONVERGED -> "CONVERGED"
+        CaptureResult.CONTROL_AWB_STATE_LOCKED -> "LOCKED"
+        CaptureResult.CONTROL_AWB_STATE_SEARCHING -> "SEARCHING"
+        else -> "INACTIVE"
+    }
+
+    private fun mapAfState(state: Int?): String = when (state) {
+        CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "FOCUSED"
+        CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN,
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> "SCANNING"
+        CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "UNFOCUSED"
+        else -> "INACTIVE"
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun hasAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun applyZoomSettings(
+        builder: CaptureRequest.Builder,
+        info: InternalCameraInfo,
+    ) {
+        val caps = info.publicCapabilities
+        val hardwareZoom = if (activeDiscreteTeleMode) {
+            ZoomHelper.clampZoomRatio(currentZoomRatio / ZoomHelper.ZOOM_2X, caps.zoomRatioRange)
+        } else {
+            ZoomHelper.clampZoomRatio(currentZoomRatio, caps.zoomRatioRange)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && caps.usesControlZoomRatio) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, hardwareZoom)
+        } else {
+            val bounds = caps.activeArrayBounds ?: return
+            val crop = if (hardwareZoom > ZoomHelper.ZOOM_1X) {
+                ZoomHelper.computeZoomCropBounds(bounds, hardwareZoom)
+            } else {
+                bounds
+            }
+            builder.set(
+                CaptureRequest.SCALER_CROP_REGION,
+                Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height),
+            )
+        }
+    }
+
+    private fun startZoomAnimationLocked(target: Float, animate: Boolean) {
+        if (!animate) {
+            zoomAnimRunnable?.let { cameraHandler.removeCallbacks(it) }
+            zoomAnimRunnable = null
+            zoomChaseTarget = target
+            if (zoomChaseRunnable == null) {
+                val runnable = object : Runnable {
+                    override fun run() {
+                        if (disposed || !active || zoomChaseRunnable !== this) return
+                        val nextZoom = ZoomHelper.chaseZoomRatio(currentZoomRatio, zoomChaseTarget)
+                        currentZoomRatio = nextZoom
+                        _appliedZoomRatio.value = nextZoom
+                        try {
+                            applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                        } catch (e: Exception) {
+                            zoomChaseRunnable = null
+                            _failure.value = AppFailure(
+                                "APPLY_ZOOM_FAILED",
+                                e.message ?: "Failed to update zoom.",
+                            )
+                            return
+                        }
+                        if (kotlin.math.abs(zoomChaseTarget - nextZoom) > 0.003f) {
+                            cameraHandler.postDelayed(this, ZoomHelper.ANIMATION_FRAME_INTERVAL_MS)
+                        } else {
+                            zoomChaseRunnable = null
+                        }
+                    }
+                }
+                zoomChaseRunnable = runnable
+                runnable.run()
+            }
+            return
+        }
+
+        cancelZoomAnimationLocked()
+        if (kotlin.math.abs(target - currentZoomRatio) < 0.002f) {
+            currentZoomRatio = target
+            _appliedZoomRatio.value = target
+            try {
+                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+            } catch (e: Exception) {
+                _failure.value = AppFailure(
+                    "APPLY_ZOOM_FAILED",
+                    e.message ?: "Failed to update zoom.",
+                )
+            }
+            return
+        }
+
+        zoomAnimStartRatio = currentZoomRatio
+        zoomAnimEndRatio = target
+        zoomAnimStartElapsedMs = SystemClock.elapsedRealtime()
+        Log.d(
+            TAG,
+            "zoom transition start=${zoomAnimStartRatio}x target=${zoomAnimEndRatio}x " +
+                "controlZoom=${activeCameraInfo?.publicCapabilities?.usesControlZoomRatio}",
+        )
+
+        val runnable = object : Runnable {
+            override fun run() {
+                if (disposed || !active || zoomAnimRunnable !== this) return
+                val elapsed = SystemClock.elapsedRealtime() - zoomAnimStartElapsedMs
+                val fraction = (elapsed.toFloat() / ZoomHelper.DEFAULT_ANIMATION_DURATION_MS.toFloat())
+                    .coerceIn(0f, 1f)
+                val nextZoom = ZoomHelper.interpolateZoomRatio(
+                    startRatio = zoomAnimStartRatio,
+                    targetRatio = zoomAnimEndRatio,
+                    fraction = fraction,
+                )
+                currentZoomRatio = nextZoom
+                _appliedZoomRatio.value = nextZoom
+                try {
+                    applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                } catch (_: Exception) {
+                    zoomAnimRunnable = null
+                    return
+                }
+                if (fraction < 1f) {
+                    cameraHandler.postDelayed(this, ZoomHelper.ANIMATION_FRAME_INTERVAL_MS)
+                } else {
+                    currentZoomRatio = zoomAnimEndRatio
+                    _appliedZoomRatio.value = zoomAnimEndRatio
+                    zoomAnimRunnable = null
+                    Log.d(TAG, "zoom transition completed applied=${currentZoomRatio}x")
+                }
+            }
+        }
+        zoomAnimRunnable = runnable
+        cameraHandler.post(runnable)
+    }
+
+    private fun cancelZoomAnimationLocked() {
+        zoomAnimRunnable?.let { cameraHandler.removeCallbacks(it) }
+        zoomAnimRunnable = null
+        zoomChaseRunnable?.let { cameraHandler.removeCallbacks(it) }
+        zoomChaseRunnable = null
+    }
+
+    private companion object {
+        const val TAG = "LogCamEngine"
+    }
+}
