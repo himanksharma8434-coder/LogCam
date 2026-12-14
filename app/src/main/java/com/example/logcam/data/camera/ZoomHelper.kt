@@ -103,8 +103,21 @@ object ZoomHelper {
             .coerceIn(0f, 1f)
     }
 
-    fun quickZoomStops(maxManualZoom: Float): List<Float> =
-        listOf(1.0f, 2.0f, 3.0f, 4.0f, 6.0f).filter { it <= maxManualZoom + 0.01f }
+    fun quickZoomStops(
+        maxManualZoom: Float,
+        minZoom: Float = ZOOM_1X,
+    ): List<Float> {
+        val stops = mutableListOf<Float>()
+        if (minZoom <= 0.85f) {
+            stops.add(minZoom)
+        }
+        for (standard in listOf(1.0f, 2.0f, 3.0f, 4.0f, 6.0f)) {
+            if (standard >= minZoom - 0.01f && standard <= maxManualZoom + 0.01f) {
+                stops.add(standard)
+            }
+        }
+        return stops
+    }
 
     fun computeZoomCropBounds(
         activeArray: ActiveArrayBounds,

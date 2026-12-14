@@ -17,6 +17,7 @@ import com.example.logcam.domain.model.ActiveArrayBounds
 import com.example.logcam.domain.model.AudioEncoderCapability
 import com.example.logcam.domain.model.CameraCapabilities
 import com.example.logcam.domain.model.CameraFacing
+import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import com.example.logcam.domain.model.WhiteBalanceMode
 import kotlin.math.abs
@@ -49,9 +50,11 @@ object CameraCapabilitiesInspector {
         val height: Int,
         val fps: Int,
         val targetBitrateBps: Int,
+        val codec: VideoCodec,
     )
 
-    private data class HevcEncoderMeta(
+    private data class VideoEncoderMeta(
+        val codec: VideoCodec,
         val name: String,
         val videoCapabilities: MediaCodecInfo.VideoCapabilities,
         val supportsMain8Bit: Boolean,
@@ -60,8 +63,9 @@ object CameraCapabilitiesInspector {
     )
 
     fun discoverMainCameras(cameraManager: CameraManager): List<InternalCameraInfo> {
-        val hevcEncoders = findHevcEncoders()
-        val aacCapability = findAacAudioCapability()
+        val videoEncoders = findVideoEncoders()
+        val aacCapability48k = findAacAudioCapability(sampleRateHz = 48_000)
+        val aacCapability44k = findAacAudioCapability(sampleRateHz = 44_100)
         val backCandidates = mutableListOf<InternalCameraInfo>()
         var selectedFront: InternalCameraInfo? = null
 
@@ -209,10 +213,11 @@ object CameraCapabilitiesInspector {
                 focalLengths.distinct().size.coerceAtLeast(1)
             }
 
+            val hardwareLevel = mapHardwareLevel(chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL))
             val publicCapabilities = CameraCapabilities(
                 cameraId = cameraId,
                 facing = facing,
-                hardwareLevel = mapHardwareLevel(chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)),
+                hardwareLevel = hardwareLevel,
                 previewSize = previewSize,
                 sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 timestampSourceRealtime = timestampSourceRealtime,
@@ -242,8 +247,15 @@ object CameraCapabilitiesInspector {
                 usesControlZoomRatio = usesControlZoomRatio,
                 isLogicalMultiCamera = isLogicalMultiCamera,
                 physicalLensCount = physicalLensCount,
-                supportedVideoProfiles = querySupportedVideoProfiles(chars, streamMap, hevcEncoders),
-                audioCapability = aacCapability,
+                supportedVideoProfiles = querySupportedVideoProfiles(
+                    characteristics = chars,
+                    streamMap = streamMap,
+                    videoEncoders = videoEncoders,
+                    hardwareLevel = hardwareLevel,
+                    previewSize = previewSize,
+                ),
+                audioCapability = aacCapability48k,
+                fallbackAudioCapability = aacCapability44k,
             )
 
             val info = InternalCameraInfo(
@@ -322,9 +334,11 @@ object CameraCapabilitiesInspector {
     private fun querySupportedVideoProfiles(
         characteristics: CameraCharacteristics,
         streamMap: StreamConfigurationMap,
-        hevcEncoders: List<HevcEncoderMeta>,
+        videoEncoders: List<VideoEncoderMeta>,
+        hardwareLevel: String,
+        previewSize: Size,
     ): List<VideoProfileCapability> {
-        if (hevcEncoders.isEmpty()) return emptyList()
+        if (videoEncoders.isEmpty()) return emptyList()
         val codecSizes = streamMap.getOutputSizes(MediaCodec::class.java)
             ?: streamMap.getOutputSizes(MediaRecorder::class.java)
             ?: return emptyList()
@@ -332,13 +346,21 @@ object CameraCapabilitiesInspector {
             ?: emptyArray()
 
         val candidates = listOf(
-            CandidateProfile(3840, 2160, 30, targetBitrateBps = 90_000_000),
-            CandidateProfile(1920, 1080, 30, targetBitrateBps = 45_000_000),
-            CandidateProfile(1920, 1080, 60, targetBitrateBps = 65_000_000),
+            CandidateProfile(3840, 2160, 30, targetBitrateBps = 90_000_000, codec = VideoCodec.HEVC),
+            CandidateProfile(1920, 1080, 30, targetBitrateBps = 45_000_000, codec = VideoCodec.HEVC),
+            CandidateProfile(1920, 1080, 60, targetBitrateBps = 65_000_000, codec = VideoCodec.HEVC),
+            CandidateProfile(1280, 720, 30, targetBitrateBps = 24_000_000, codec = VideoCodec.HEVC),
+            CandidateProfile(3840, 2160, 30, targetBitrateBps = 90_000_000, codec = VideoCodec.H264),
+            CandidateProfile(1920, 1080, 30, targetBitrateBps = 45_000_000, codec = VideoCodec.H264),
+            CandidateProfile(1920, 1080, 60, targetBitrateBps = 65_000_000, codec = VideoCodec.H264),
+            CandidateProfile(1280, 720, 30, targetBitrateBps = 24_000_000, codec = VideoCodec.H264),
         )
 
         val profiles = mutableListOf<VideoProfileCapability>()
         for (candidate in candidates) {
+            if (hardwareLevel == "LEGACY" && candidate.width > maxOf(previewSize.width, 1920)) {
+                continue
+            }
             val matchingSize = codecSizes.firstOrNull {
                 it.width == candidate.width && it.height == candidate.height
             } ?: continue
@@ -352,12 +374,13 @@ object CameraCapabilitiesInspector {
                 continue
             }
 
-            val matchingEncoder = hevcEncoders.firstOrNull {
-                it.videoCapabilities.areSizeAndRateSupported(
-                    candidate.width,
-                    candidate.height,
-                    candidate.fps.toDouble(),
-                )
+            val matchingEncoder = videoEncoders.firstOrNull { encoder ->
+                encoder.codec == candidate.codec &&
+                    encoder.videoCapabilities.areSizeAndRateSupported(
+                        candidate.width,
+                        candidate.height,
+                        candidate.fps.toDouble(),
+                    )
             } ?: continue
 
             val bitrateRange = matchingEncoder.videoCapabilities.bitrateRange
@@ -374,49 +397,56 @@ object CameraCapabilitiesInspector {
                     encoderName = matchingEncoder.name,
                     supportsMainProfile8Bit = matchingEncoder.supportsMain8Bit,
                     supportsVbrBitrateMode = matchingEncoder.supportsVbr,
+                    codec = candidate.codec,
                 )
             )
         }
         return profiles
     }
 
-    private fun findHevcEncoders(): List<HevcEncoderMeta> {
+    private fun findVideoEncoders(): List<VideoEncoderMeta> {
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        val encoders = mutableListOf<HevcEncoderMeta>()
+        val encoders = mutableListOf<VideoEncoderMeta>()
         for (info in codecList.codecInfos) {
             if (!info.isEncoder) continue
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) continue
-            if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
-                continue
-            }
-            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-            val videoCaps = caps.videoCapabilities ?: continue
             val isHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 info.isHardwareAccelerated
             } else {
                 !info.name.startsWith("OMX.google.", ignoreCase = true) &&
                     !info.name.startsWith("c2.android.", ignoreCase = true)
             }
-            val supportsMain = caps.profileLevels.any {
-                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-            }
-            val supportsVbr = caps.encoderCapabilities
-                ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) == true
-            encoders.add(
-                HevcEncoderMeta(
-                    name = info.name,
-                    videoCapabilities = videoCaps,
-                    supportsMain8Bit = supportsMain,
-                    supportsVbr = supportsVbr,
-                    isHardware = isHardware,
+            for (codec in VideoCodec.entries) {
+                if (!info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }) {
+                    continue
+                }
+                val caps = info.getCapabilitiesForType(codec.mimeType)
+                val videoCaps = caps.videoCapabilities ?: continue
+                val targetProfile = when (codec) {
+                    VideoCodec.HEVC -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                    VideoCodec.H264 -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                }
+                val supportsMain = caps.profileLevels.any { it.profile == targetProfile }
+                val supportsVbr = caps.encoderCapabilities
+                    ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) == true
+                encoders.add(
+                    VideoEncoderMeta(
+                        codec = codec,
+                        name = info.name,
+                        videoCapabilities = videoCaps,
+                        supportsMain8Bit = supportsMain,
+                        supportsVbr = supportsVbr,
+                        isHardware = isHardware,
+                    )
                 )
-            )
+            }
         }
-        return encoders.sortedByDescending { it.isHardware }
+        return encoders.sortedWith(compareByDescending<VideoEncoderMeta> { it.isHardware }.thenBy { it.codec.ordinal })
     }
 
-    private fun findAacAudioCapability(): AudioEncoderCapability? {
+    private fun findAacAudioCapability(sampleRateHz: Int): AudioEncoderCapability? {
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val candidates = mutableListOf<Pair<Boolean, AudioEncoderCapability>>()
         for (info in codecList.codecInfos) {
             if (!info.isEncoder) continue
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) continue
@@ -425,21 +455,28 @@ object CameraCapabilitiesInspector {
             }
             val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_AUDIO_AAC)
             val audioCaps = caps.audioCapabilities ?: continue
-            val supports48k = audioCaps.isSampleRateSupported(48_000)
-            if (!supports48k) continue
+            if (!audioCaps.isSampleRateSupported(sampleRateHz)) continue
 
+            val isHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isHardwareAccelerated
+            } else {
+                !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                    !info.name.startsWith("c2.android.", ignoreCase = true)
+            }
             val bitrateRange = audioCaps.bitrateRange
             val targetBitrate = 192_000.coerceIn(bitrateRange.lower, bitrateRange.upper)
-            return AudioEncoderCapability(
-                encoderName = info.name,
-                sampleRateHz = 48_000,
-                targetBitrateBps = targetBitrate,
-                minBitrateBps = bitrateRange.lower,
-                maxBitrateBps = bitrateRange.upper,
-                maxInputChannelCount = audioCaps.maxInputChannelCount.coerceAtLeast(1),
+            candidates.add(
+                isHardware to AudioEncoderCapability(
+                    encoderName = info.name,
+                    sampleRateHz = sampleRateHz,
+                    targetBitrateBps = targetBitrate,
+                    minBitrateBps = bitrateRange.lower,
+                    maxBitrateBps = bitrateRange.upper,
+                    maxInputChannelCount = audioCaps.maxInputChannelCount.coerceAtLeast(1),
+                )
             )
         }
-        return null
+        return candidates.sortedByDescending { it.first }.firstOrNull()?.second
     }
 
     private fun mapHardwareLevel(level: Int?): String = when (level) {

@@ -26,8 +26,10 @@ import android.util.Log
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.example.logcam.core.error.AppFailure
+import com.example.logcam.core.error.FailureFallbackAction
 import com.example.logcam.data.recording.InsufficientStorageException
 import com.example.logcam.data.recording.RecordingMath
+import com.example.logcam.data.recording.StrictCodecConfigException
 import com.example.logcam.data.recording.VideoRecordingPipeline
 import com.example.logcam.domain.model.CameraCapabilities
 import com.example.logcam.domain.model.CameraFacing
@@ -85,6 +87,9 @@ class Camera2Engine(
     private val _usingOpticalTelephotoLens = MutableStateFlow(false)
     val usingOpticalTelephotoLens: StateFlow<Boolean> = _usingOpticalTelephotoLens.asStateFlow()
 
+    private val _effectiveLogEnabled = MutableStateFlow(true)
+    val effectiveLogEnabled: StateFlow<Boolean> = _effectiveLogEnabled.asStateFlow()
+
     // Camera-thread owned state.
     private var discoveredCameras: List<InternalCameraInfo> = emptyList()
     private var activePrimaryInfo: InternalCameraInfo? = null
@@ -100,6 +105,7 @@ class Camera2Engine(
     private var requestedFacing = CameraFacing.BACK
     private var logEnabled = true
     private var logStrength = LogCurve.DEFAULT_STRENGTH
+    private var allowCompatibilityFallback = false
     private var preferredVideoProfile = VideoProfileKey.UHD_4K_30
     private var manualConfig = ManualControls()
     private var activeAfRegion: MeteringRectangle? = null
@@ -210,6 +216,7 @@ class Camera2Engine(
             requestedFacing = settings.facing
             logEnabled = settings.logEnabled
             logStrength = settings.logStrength.coerceIn(0f, 1f)
+            allowCompatibilityFallback = settings.allowCompatibilityFallback
             targetZoomRatio = settings.zoomRatio
             cancelZoomAnimationLocked()
             preferredVideoProfile = settings.preferredVideoProfile
@@ -272,13 +279,16 @@ class Camera2Engine(
             val info = activeCameraInfo
             if (enabled && info != null && !info.publicCapabilities.supportsToneCurve) {
                 _failure.value = AppFailure(
-                    "TONEMAP_UNSUPPORTED",
-                    "Camera ${info.publicCapabilities.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
+                    code = "TONEMAP_UNSUPPORTED",
+                    message = "Camera ${info.publicCapabilities.cameraId} does not support Log curves (TONEMAP_MODE_CONTRAST_CURVE).",
+                    fallbackAction = FailureFallbackAction.DISABLE_LOG_STANDARD,
+                    fallbackActionLabel = "Continue in Standard",
                 )
                 return@post
             }
             logEnabled = enabled
             logStrength = strength.coerceIn(0f, 1f)
+            _effectiveLogEnabled.value = enabled && (info?.publicCapabilities?.supportsToneCurve != false)
             _failure.value = null
             try {
                 applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
@@ -288,6 +298,13 @@ class Camera2Engine(
                     e.message ?: "Failed to update tone curve.",
                 )
             }
+        }
+    }
+
+    fun updateCompatibilityFallback(enabled: Boolean) {
+        cameraHandler.post {
+            if (disposed) return@post
+            allowCompatibilityFallback = enabled
         }
     }
 
@@ -420,10 +437,13 @@ class Camera2Engine(
                 return@post
             }
             val info = activeCameraInfo
-            if (info != null && info.publicCapabilities.profileFor(profile.width, profile.height, profile.fps) == null) {
+            if (info != null && info.publicCapabilities.profileFor(profile) == null) {
+                val fallback = info.publicCapabilities.recommendedFallbackProfile(profile)
                 _failure.value = AppFailure(
-                    "VIDEO_PROFILE_UNSUPPORTED",
-                    "Requested ${profile.width}x${profile.height} @ ${profile.fps} fps is not supported on camera ${info.publicCapabilities.cameraId}.",
+                    code = "VIDEO_PROFILE_UNSUPPORTED",
+                    message = "${profile.label} is not supported on camera ${info.publicCapabilities.cameraId}.",
+                    fallbackAction = if (fallback != null) FailureFallbackAction.SWITCH_VIDEO_PROFILE else null,
+                    fallbackActionLabel = fallback?.let { "Use ${it.label}" },
                 )
                 return@post
             }
@@ -432,7 +452,7 @@ class Camera2Engine(
         }
     }
 
-    fun startRecording(displayRotationDegrees: Int) {
+    fun startRecording(displayRotationDegrees: Int, allowCompatibilityRetry: Boolean = false) {
         cameraHandler.post {
             if (disposed) return@post
             if (_recordingStatus.value.phase != RecordingPhase.IDLE || recordingPipeline != null) {
@@ -454,19 +474,48 @@ class Camera2Engine(
             }
 
             val caps = info.publicCapabilities
-            val profile = caps.resolveVideoProfile(preferredVideoProfile)
+            val allowFallbackNow = allowCompatibilityFallback || allowCompatibilityRetry
+            val profile = caps.profileFor(preferredVideoProfile)
+                ?: if (allowFallbackNow) {
+                    caps.recommendedFallbackProfile(preferredVideoProfile)
+                } else {
+                    val fallback = caps.recommendedFallbackProfile(preferredVideoProfile)
+                    _failure.value = AppFailure(
+                        code = "VIDEO_PROFILE_UNSUPPORTED",
+                        message = "${preferredVideoProfile.label} is not supported on Camera ${caps.cameraId}.",
+                        fallbackAction = if (fallback != null) FailureFallbackAction.SWITCH_VIDEO_PROFILE else null,
+                        fallbackActionLabel = fallback?.let { "Switch to ${it.label}" },
+                    )
+                    return@post
+                }
             if (profile == null) {
                 _failure.value = AppFailure(
                     "VIDEO_PROFILE_UNSUPPORTED",
-                    "Camera ${caps.cameraId} or HEVC encoder does not support any configured video profile.",
+                    "Camera ${caps.cameraId} or available video encoders do not support any recording profile.",
                 )
                 return@post
             }
-            val audioCap = caps.audioCapability
+            val audioCap = caps.audioCapability ?: run {
+                val fallbackAudio = caps.fallbackAudioCapability
+                if (fallbackAudio != null && allowFallbackNow) {
+                    fallbackAudio
+                } else if (fallbackAudio != null) {
+                    val khzLabel = String.format(java.util.Locale.US, "%.1f kHz", fallbackAudio.sampleRateHz / 1000.0)
+                    _failure.value = AppFailure(
+                        code = "AUDIO_SAMPLE_RATE_UNSUPPORTED",
+                        message = "48 kHz AAC encoder unavailable; $khzLabel AAC is supported on this device.",
+                        fallbackAction = FailureFallbackAction.ENABLE_AUDIO_44K_FALLBACK,
+                        fallbackActionLabel = "Record with $khzLabel Audio",
+                    )
+                    return@post
+                } else {
+                    null
+                }
+            }
             if (audioCap == null) {
                 _failure.value = AppFailure(
                     "AUDIO_ENCODER_UNSUPPORTED",
-                    "Device does not expose a 48 kHz AAC encoder.",
+                    "Device does not expose a compatible AAC audio encoder.",
                 )
                 return@post
             }
@@ -490,6 +539,7 @@ class Camera2Engine(
                 audioCapability = audioCap,
                 timestampSourceRealtime = caps.timestampSourceRealtime,
                 orientationHintDegrees = orientationHint,
+                allowCompatibilityFallback = allowFallbackNow,
                 onStorageLow = { msg ->
                     cameraHandler.post {
                         stopRecordingLocked(
@@ -518,11 +568,20 @@ class Camera2Engine(
                 _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
                 _failure.value = AppFailure("AUDIO_PERMISSION_DENIED", e.message ?: "Microphone permission denied.")
                 return@post
+            } catch (e: StrictCodecConfigException) {
+                _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
+                _failure.value = AppFailure(
+                    code = "RECORD_CODEC_STRICT_FAILED",
+                    message = e.message ?: "Hardware encoder rejected strict BT.709/profile recording options.",
+                    fallbackAction = FailureFallbackAction.RETRY_RELAXED_CODEC,
+                    fallbackActionLabel = "Retry Compat Encoding",
+                )
+                return@post
             } catch (e: Exception) {
                 _recordingStatus.value = RecordingStatus(phase = RecordingPhase.IDLE)
                 _failure.value = AppFailure(
                     "RECORD_INIT_FAILED",
-                    e.message ?: "Failed to initialize HEVC/AAC recording pipeline.",
+                    e.message ?: "Failed to initialize ${profile.codec.label}/AAC recording pipeline.",
                 )
                 return@post
             }
@@ -628,6 +687,7 @@ class Camera2Engine(
             requestedFacing = settings.facing
             logEnabled = settings.logEnabled
             logStrength = settings.logStrength.coerceIn(0f, 1f)
+            allowCompatibilityFallback = settings.allowCompatibilityFallback
             targetZoomRatio = settings.zoomRatio
             cancelZoomAnimationLocked()
             preferredVideoProfile = settings.preferredVideoProfile
@@ -761,12 +821,21 @@ class Camera2Engine(
             val openCaps = openTarget.publicCapabilities
 
             if (logEnabled && !openCaps.supportsToneCurve) {
-                _lifecycleState.value = CameraLifecycleState.ERROR
-                _failure.value = AppFailure(
-                    "TONEMAP_UNSUPPORTED",
-                    "Camera ${openCaps.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
-                )
-                return
+                if (allowCompatibilityFallback) {
+                    _effectiveLogEnabled.value = false
+                } else {
+                    _effectiveLogEnabled.value = false
+                    _lifecycleState.value = CameraLifecycleState.ERROR
+                    _failure.value = AppFailure(
+                        code = "TONEMAP_UNSUPPORTED",
+                        message = "Camera ${openCaps.cameraId} does not support Log curves (TONEMAP_MODE_CONTRAST_CURVE).",
+                        fallbackAction = FailureFallbackAction.DISABLE_LOG_STANDARD,
+                        fallbackActionLabel = "Continue in Standard",
+                    )
+                    return
+                }
+            } else {
+                _effectiveLogEnabled.value = logEnabled && openCaps.supportsToneCurve
             }
 
             activePrimaryInfo = selected
@@ -1153,12 +1222,7 @@ class Camera2Engine(
 
     private fun applyToneCurveSettings(builder: CaptureRequest.Builder, info: InternalCameraInfo) {
         val caps = info.publicCapabilities
-        if (logEnabled) {
-            if (!caps.supportsToneCurve) {
-                throw IllegalStateException(
-                    "Camera ${caps.cameraId} does not support TONEMAP_MODE_CONTRAST_CURVE.",
-                )
-            }
+        if (logEnabled && caps.supportsToneCurve) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
             builder.set(
                 CaptureRequest.TONEMAP_CURVE,
