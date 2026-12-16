@@ -26,6 +26,8 @@ class CameraRepositoryImpl(
     override val recordingStatus: StateFlow<RecordingStatus> = engine.recordingStatus
     override val appliedZoomRatio: StateFlow<Float> = engine.appliedZoomRatio
     override val usingOpticalTelephotoLens: StateFlow<Boolean> = engine.usingOpticalTelephotoLens
+    override val effectiveLogEnabled: StateFlow<Boolean> = engine.effectiveLogEnabled
+    override val isTapFocusLocked: StateFlow<Boolean> = engine.isTapFocusLocked
 
     override fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings) {
         engine.attachSurfaceAndOpen(surfaceTexture, settings)
@@ -38,6 +40,9 @@ class CameraRepositoryImpl(
     override fun updateLogSettings(enabled: Boolean, strength: Float) =
         engine.updateLogSettings(enabled, strength)
 
+    override fun updateCompatibilityFallback(enabled: Boolean) =
+        engine.updateCompatibilityFallback(enabled)
+
     override fun setZoomRatio(zoomRatio: Float, animate: Boolean) =
         engine.setZoomRatio(zoomRatio, animate)
 
@@ -47,11 +52,13 @@ class CameraRepositoryImpl(
     override fun triggerTapToFocus(normX: Float, normY: Float, displayRotationDegrees: Int) =
         engine.triggerTapToFocus(normX, normY, displayRotationDegrees)
 
+    override fun clearTapToFocusLock() = engine.clearTapToFocusLock()
+
     override fun updateVideoProfile(profile: VideoProfileKey) =
         engine.updateVideoProfile(profile)
 
-    override fun startRecording(displayRotationDegrees: Int) =
-        engine.startRecording(displayRotationDegrees)
+    override fun startRecording(displayRotationDegrees: Int, allowCompatibilityRetry: Boolean) =
+        engine.startRecording(displayRotationDegrees, allowCompatibilityRetry)
 
     override fun stopRecording() = engine.stopRecording()
 
