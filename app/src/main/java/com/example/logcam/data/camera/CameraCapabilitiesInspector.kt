@@ -17,16 +17,19 @@ import com.example.logcam.domain.model.ActiveArrayBounds
 import com.example.logcam.domain.model.AudioEncoderCapability
 import com.example.logcam.domain.model.CameraCapabilities
 import com.example.logcam.domain.model.CameraFacing
+import com.example.logcam.domain.model.RecordingAspectRatio
 import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import com.example.logcam.domain.model.WhiteBalanceMode
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class InternalCameraInfo(
     val publicCapabilities: CameraCapabilities,
     val availableToneMapModes: IntArray,
     val preferredStandardColorCorrectionMode: Int?,
     val preferredAutoAfMode: Int?,
+    val supportsTapAfAuto: Boolean = false,
     val previewFpsRange: Range<Int>?,
     val availableFpsRanges: List<Range<Int>>,
     val wbCalibration: WhiteBalanceCalibration,
@@ -93,7 +96,10 @@ object CameraCapabilitiesInspector {
             }
 
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
-            val previewSize = selectPreviewSize(streamMap) ?: continue
+            val previewSizesByRatio = selectPreviewSizesByRatio(streamMap)
+            val previewSize = previewSizesByRatio[RecordingAspectRatio.RATIO_16_9]
+                ?: selectPreviewSize(streamMap)
+                ?: continue
 
             val toneMapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
             val maxCurvePoints = chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
@@ -158,10 +164,13 @@ object CameraCapabilitiesInspector {
             val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
                 ?.takeIf { it > 0f }
             val rawAfModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            val supportsTapAfAuto = rawAfModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
             val preferredAutoAfMode = when {
+                rawAfModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 rawAfModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
                     CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                rawAfModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) ->
+                supportsTapAfAuto ->
                     CameraMetadata.CONTROL_AF_MODE_AUTO
                 else -> null
             }
@@ -256,6 +265,7 @@ object CameraCapabilitiesInspector {
                 ),
                 audioCapability = aacCapability48k,
                 fallbackAudioCapability = aacCapability44k,
+                previewSizesByRatio = previewSizesByRatio,
             )
 
             val info = InternalCameraInfo(
@@ -263,6 +273,7 @@ object CameraCapabilitiesInspector {
                 availableToneMapModes = toneMapModes,
                 preferredStandardColorCorrectionMode = preferredStandardColorCorrectionMode,
                 preferredAutoAfMode = preferredAutoAfMode,
+                supportsTapAfAuto = supportsTapAfAuto,
                 previewFpsRange = selectPreviewFpsRange(fpsRanges),
                 availableFpsRanges = fpsRanges,
                 wbCalibration = WhiteBalanceCalibration.fromCharacteristics(chars),
@@ -331,6 +342,24 @@ object CameraCapabilitiesInspector {
             ?: sizes.maxByOrNull { it.width * it.height }
     }
 
+    private fun selectPreviewSizesByRatio(streamMap: StreamConfigurationMap): Map<RecordingAspectRatio, Size> {
+        val sizes = streamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        if (sizes.isEmpty()) return emptyMap()
+        val map = linkedMapOf<RecordingAspectRatio, Size>()
+        for (ratio in RecordingAspectRatio.entries) {
+            val matching = sizes.filter { ratio.matches(it.width, it.height) }
+            if (matching.isEmpty()) continue
+            val selected = matching
+                .filter { it.width <= 2400 && it.height <= 1920 }
+                .maxByOrNull { it.width * it.height }
+                ?: matching.minByOrNull { it.width * it.height }
+            if (selected != null) {
+                map[ratio] = selected
+            }
+        }
+        return map
+    }
+
     private fun querySupportedVideoProfiles(
         characteristics: CameraCharacteristics,
         streamMap: StreamConfigurationMap,
@@ -345,7 +374,7 @@ object CameraCapabilitiesInspector {
         val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?: emptyArray()
 
-        val candidates = listOf(
+        val candidates = mutableListOf(
             CandidateProfile(3840, 2160, 30, targetBitrateBps = 90_000_000, codec = VideoCodec.HEVC),
             CandidateProfile(1920, 1080, 30, targetBitrateBps = 45_000_000, codec = VideoCodec.HEVC),
             CandidateProfile(1920, 1080, 60, targetBitrateBps = 65_000_000, codec = VideoCodec.HEVC),
@@ -355,6 +384,32 @@ object CameraCapabilitiesInspector {
             CandidateProfile(1920, 1080, 60, targetBitrateBps = 65_000_000, codec = VideoCodec.H264),
             CandidateProfile(1280, 720, 30, targetBitrateBps = 24_000_000, codec = VideoCodec.H264),
         )
+
+        // Dynamically add top hardware-supported sizes for Full (~20:9), 4:3, and 1:1 aspect ratios.
+        for (ratio in listOf(
+            RecordingAspectRatio.RATIO_FULL,
+            RecordingAspectRatio.RATIO_4_3,
+            RecordingAspectRatio.RATIO_1_1,
+        )) {
+            val ratioSizes = codecSizes
+                .filter { sz ->
+                    sz.width >= 720 &&
+                        sz.height >= 720 &&
+                        sz.width <= 4096 &&
+                        sz.width % 2 == 0 &&
+                        sz.height % 2 == 0 &&
+                        ratio.matches(sz.width, sz.height)
+                }
+                .sortedByDescending { it.width * it.height }
+
+            for (sz in ratioSizes.distinctBy { it.height }) {
+                val bitrate = (45_000_000.0 * (sz.width.toDouble() * sz.height.toDouble()) / (1920.0 * 1080.0))
+                    .roundToInt()
+                    .coerceIn(24_000_000, 95_000_000)
+                candidates.add(CandidateProfile(sz.width, sz.height, 30, targetBitrateBps = bitrate, codec = VideoCodec.HEVC))
+                candidates.add(CandidateProfile(sz.width, sz.height, 30, targetBitrateBps = bitrate, codec = VideoCodec.H264))
+            }
+        }
 
         val profiles = mutableListOf<VideoProfileCapability>()
         for (candidate in candidates) {
@@ -402,6 +457,7 @@ object CameraCapabilitiesInspector {
             )
         }
         return profiles
+            .distinctBy { it.key }
     }
 
     private fun findVideoEncoders(): List<VideoEncoderMeta> {

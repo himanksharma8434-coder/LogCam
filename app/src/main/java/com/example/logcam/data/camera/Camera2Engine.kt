@@ -23,6 +23,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.example.logcam.core.error.AppFailure
@@ -90,6 +91,9 @@ class Camera2Engine(
     private val _effectiveLogEnabled = MutableStateFlow(true)
     val effectiveLogEnabled: StateFlow<Boolean> = _effectiveLogEnabled.asStateFlow()
 
+    private val _isTapFocusLocked = MutableStateFlow(false)
+    val isTapFocusLocked: StateFlow<Boolean> = _isTapFocusLocked.asStateFlow()
+
     // Camera-thread owned state.
     private var discoveredCameras: List<InternalCameraInfo> = emptyList()
     private var activePrimaryInfo: InternalCameraInfo? = null
@@ -98,6 +102,7 @@ class Camera2Engine(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
+    private var activeSessionPreviewSize: Size? = null
     private var active = false
     private var disposed = false
     private var openGeneration = 0L
@@ -109,6 +114,7 @@ class Camera2Engine(
     private var preferredVideoProfile = VideoProfileKey.UHD_4K_30
     private var manualConfig = ManualControls()
     private var activeAfRegion: MeteringRectangle? = null
+    private var tapFocusLocked = false
     private var targetZoomRatio = ZoomHelper.ZOOM_1X
     private var currentZoomRatio = ZoomHelper.ZOOM_1X
     private var activeDiscreteTeleMode = false
@@ -222,6 +228,8 @@ class Camera2Engine(
             preferredVideoProfile = settings.preferredVideoProfile
             manualConfig = settings.manualControls
             activeAfRegion = null
+            tapFocusLocked = false
+            _isTapFocusLocked.value = false
             active = true
             _failure.value = null
             openSelectedCameraLocked(allowFallbackFacing = true)
@@ -259,6 +267,8 @@ class Camera2Engine(
             _appliedZoomRatio.value = ZoomHelper.ZOOM_1X
             _usingOpticalTelephotoLens.value = false
             activeAfRegion = null
+            tapFocusLocked = false
+            _isTapFocusLocked.value = false
             lastReportedIso = null
             lastReportedExposureNs = null
             lastReportedFocusDistance = null
@@ -362,6 +372,8 @@ class Camera2Engine(
             }
             if (controls.afMode != FocusMode.AUTO) {
                 activeAfRegion = null
+                tapFocusLocked = false
+                _isTapFocusLocked.value = false
             }
             val normalized = normalizeConfigForCamera(controls, caps, seedFromMetered = true)
             manualConfig = normalized
@@ -409,9 +421,30 @@ class Camera2Engine(
                 isFrontCamera = caps.facing == CameraFacing.FRONT,
             )
             activeAfRegion = box.toMeteringRectangle()
+            val wasLocked = tapFocusLocked
+            tapFocusLocked = true
+            _isTapFocusLocked.value = true
 
             try {
                 val includeEncoder = encoderSurface != null
+                if (wasLocked) {
+                    val cancelBuilder = buildCaptureRequestBuilder(
+                        device = device,
+                        info = info,
+                        targetPreview = targetPreview,
+                        includeEncoder = includeEncoder,
+                    )
+                    cancelBuilder.set(
+                        CaptureRequest.CONTROL_AF_TRIGGER,
+                        CameraMetadata.CONTROL_AF_TRIGGER_CANCEL,
+                    )
+                    session.capture(cancelBuilder.build(), captureCallback, cameraHandler)
+                }
+
+                // Set repeating request first with CONTROL_AF_MODE_AUTO + AF region so the trigger
+                // scans directly on the tapped box and locks cleanly instead of drifting back to CAF.
+                applyPreviewRequestLocked(includeEncoder = includeEncoder)
+
                 val triggerBuilder = buildCaptureRequestBuilder(
                     device = device,
                     info = info,
@@ -423,7 +456,44 @@ class Camera2Engine(
                     CameraMetadata.CONTROL_AF_TRIGGER_START,
                 )
                 session.capture(triggerBuilder.build(), captureCallback, cameraHandler)
+                Log.i(
+                    TAG,
+                    "tapToFocus norm=(${"%.2f".format(normX)},${"%.2f".format(normY)}) " +
+                        "box=(${box.x},${box.y},${box.width}x${box.height}) " +
+                        "afAuto=${info.supportsTapAfAuto} zoom=${"%.2f".format(currentZoomRatio)}",
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun clearTapToFocusLock() {
+        cameraHandler.post {
+            if (disposed) return@post
+            val wasLocked = tapFocusLocked || activeAfRegion != null
+            activeAfRegion = null
+            tapFocusLocked = false
+            _isTapFocusLocked.value = false
+            if (!active || !wasLocked || manualConfig.afMode != FocusMode.AUTO) return@post
+            val device = cameraDevice ?: return@post
+            val session = captureSession ?: return@post
+            val targetPreview = previewSurface ?: return@post
+            val info = activeCameraInfo ?: return@post
+            try {
+                val includeEncoder = encoderSurface != null
                 applyPreviewRequestLocked(includeEncoder = includeEncoder)
+                val cancelBuilder = buildCaptureRequestBuilder(
+                    device = device,
+                    info = info,
+                    targetPreview = targetPreview,
+                    includeEncoder = includeEncoder,
+                )
+                cancelBuilder.set(
+                    CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_CANCEL,
+                )
+                session.capture(cancelBuilder.build(), captureCallback, cameraHandler)
+                Log.i(TAG, "tapToFocus unlocked -> returning to continuous AF")
             } catch (_: Exception) {
             }
         }
@@ -449,6 +519,50 @@ class Camera2Engine(
             }
             preferredVideoProfile = profile
             _failure.value = null
+
+            val device = cameraDevice
+            val st = attachedSurfaceTexture
+            if (info != null && device != null && st != null && active) {
+                val desiredPreview = info.publicCapabilities.previewSizeFor(profile.aspectRatio)
+                if (desiredPreview != activeSessionPreviewSize) {
+                    try {
+                        captureSession?.stopRepeating()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        captureSession?.close()
+                    } catch (_: Exception) {
+                    }
+                    captureSession = null
+                    try {
+                        previewSurface?.release()
+                    } catch (_: Exception) {
+                    }
+                    st.setDefaultBufferSize(desiredPreview.width, desiredPreview.height)
+                    val freshSurface = Surface(st).also { previewSurface = it }
+                    activeSessionPreviewSize = desiredPreview
+                    recreateCaptureSessionLocked(
+                        device = device,
+                        info = info,
+                        targets = listOf(freshSurface),
+                        generation = openGeneration,
+                        onReady = {
+                            try {
+                                applyPreviewRequestLocked(includeEncoder = false)
+                                _failure.value = null
+                            } catch (e: Exception) {
+                                _failure.value = AppFailure(
+                                    "SESSION_CONFIG_FAILED",
+                                    e.message ?: "Failed to update preview ratio.",
+                                )
+                            }
+                        },
+                        onFailed = { code, msg ->
+                            _failure.value = AppFailure(code, msg)
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -692,6 +806,9 @@ class Camera2Engine(
             cancelZoomAnimationLocked()
             preferredVideoProfile = settings.preferredVideoProfile
             manualConfig = settings.manualControls
+            activeAfRegion = null
+            tapFocusLocked = false
+            _isTapFocusLocked.value = false
             active = true
             _failure.value = null
             attachedSurfaceTexture = surface
@@ -883,7 +1000,9 @@ class Camera2Engine(
 
             _lifecycleState.value = CameraLifecycleState.OPENING
 
-            surfaceTexture.setDefaultBufferSize(openCaps.previewSize.width, openCaps.previewSize.height)
+            val initialPreviewSize = openCaps.previewSizeFor(preferredVideoProfile.aspectRatio)
+            activeSessionPreviewSize = initialPreviewSize
+            surfaceTexture.setDefaultBufferSize(initialPreviewSize.width, initialPreviewSize.height)
             val targetSurface = Surface(surfaceTexture).also { previewSurface = it }
 
             cameraManager.openCamera(
@@ -1019,9 +1138,10 @@ class Camera2Engine(
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
+                val failSize = activeSessionPreviewSize ?: caps.previewSize
                 onFailed(
                     "SESSION_CONFIG_FAILED",
-                    "Capture session configuration failed for ${caps.previewSize.width}x${caps.previewSize.height}.",
+                    "Capture session configuration failed for ${failSize.width}x${failSize.height}.",
                 )
             }
         }
@@ -1209,7 +1329,11 @@ class Camera2Engine(
             }
 
             FocusMode.AUTO -> {
-                val autoMode = info.preferredAutoAfMode ?: CameraMetadata.CONTROL_AF_MODE_OFF
+                val autoMode = if (tapFocusLocked && info.supportsTapAfAuto) {
+                    CameraMetadata.CONTROL_AF_MODE_AUTO
+                } else {
+                    info.preferredAutoAfMode ?: CameraMetadata.CONTROL_AF_MODE_OFF
+                }
                 builder.set(CaptureRequest.CONTROL_AF_MODE, autoMode)
                 if (caps.maxAfRegions > 0) {
                     activeAfRegion?.let {
@@ -1357,6 +1481,9 @@ class Camera2Engine(
 
     private fun closeCameraResourcesLocked() {
         cancelZoomAnimationLocked()
+        activeAfRegion = null
+        tapFocusLocked = false
+        _isTapFocusLocked.value = false
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {
@@ -1378,6 +1505,7 @@ class Camera2Engine(
         } catch (_: Exception) {
         }
         previewSurface = null
+        activeSessionPreviewSize = null
     }
 
     private fun mapAeState(state: Int?): String = when (state) {
