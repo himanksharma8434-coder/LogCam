@@ -16,6 +16,7 @@ import android.util.Log
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.example.logcam.domain.model.AudioEncoderCapability
+import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,6 +32,7 @@ class VideoRecordingPipeline(
     private val audioCapability: AudioEncoderCapability,
     private val timestampSourceRealtime: Boolean,
     private val orientationHintDegrees: Int,
+    private val allowCompatibilityFallback: Boolean = false,
     private val onStorageLow: (String) -> Unit,
     private val onPipelineError: (String, String) -> Unit,
 ) {
@@ -125,28 +127,53 @@ class VideoRecordingPipeline(
     }
 
     private fun configureVideoEncoder(): MediaCodec {
-        val baseFormat = buildVideoFormat(includeZeroBFrames = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-        val firstCodec = MediaCodec.createByCodecName(videoProfile.encoderName)
-        return try {
-            firstCodec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            firstCodec
-        } catch (e: Exception) {
-            firstCodec.release()
+        val strictFormat = buildVideoFormat(
+            includeZeroBFrames = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            includeStrictExtras = true,
+        )
+        try {
+            return MediaCodec.createByCodecName(videoProfile.encoderName).apply {
+                configure(strictFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+        } catch (strictError: Exception) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                Log.w(TAG, "Retrying HEVC encoder configure without KEY_MAX_B_FRAMES: ${e.message}")
-                val fallbackFormat = buildVideoFormat(includeZeroBFrames = false)
-                MediaCodec.createByCodecName(videoProfile.encoderName).apply {
-                    configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val noBFramesFormat = buildVideoFormat(
+                    includeZeroBFrames = false,
+                    includeStrictExtras = true,
+                )
+                try {
+                    Log.w(TAG, "Retrying ${videoProfile.codec.label} configure without KEY_MAX_B_FRAMES: ${strictError.message}")
+                    return MediaCodec.createByCodecName(videoProfile.encoderName).apply {
+                        configure(noBFramesFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    }
+                } catch (_: Exception) {
                 }
-            } else {
-                throw e
+            }
+
+            if (!allowCompatibilityFallback) {
+                throw StrictCodecConfigException(
+                    "${videoProfile.encoderName} rejected strict ${videoProfile.codec.label} / BT.709 config: " +
+                        (strictError.message ?: "unsupported encoder flags"),
+                )
+            }
+
+            Log.w(TAG, "Retrying ${videoProfile.encoderName} with compatibility codec flags")
+            val compatFormat = buildVideoFormat(
+                includeZeroBFrames = false,
+                includeStrictExtras = false,
+            )
+            return MediaCodec.createByCodecName(videoProfile.encoderName).apply {
+                configure(compatFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
         }
     }
 
-    private fun buildVideoFormat(includeZeroBFrames: Boolean): MediaFormat {
+    private fun buildVideoFormat(
+        includeZeroBFrames: Boolean,
+        includeStrictExtras: Boolean,
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_HEVC,
+            videoProfile.codec.mimeType,
             videoProfile.width,
             videoProfile.height,
         ).apply {
@@ -161,21 +188,24 @@ class VideoRecordingPipeline(
             if (includeZeroBFrames && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
-            if (videoProfile.supportsVbrBitrateMode) {
-                setInteger(
-                    MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                )
+            if (includeStrictExtras) {
+                if (videoProfile.supportsVbrBitrateMode) {
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                    )
+                }
+                if (videoProfile.supportsMainProfile8Bit) {
+                    val profileLevel = when (videoProfile.codec) {
+                        VideoCodec.HEVC -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                        VideoCodec.H264 -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                    }
+                    setInteger(MediaFormat.KEY_PROFILE, profileLevel)
+                }
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
-            if (videoProfile.supportsMainProfile8Bit) {
-                setInteger(
-                    MediaFormat.KEY_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain,
-                )
-            }
-            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         }
     }
 
@@ -671,28 +701,41 @@ class VideoRecordingPipeline(
             listOf(AudioFormat.CHANNEL_IN_MONO to 1)
         }
 
-        for ((channelMask, count) in candidateChannels) {
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuf <= 0) continue
-
-            val bufferSize = maxOf(minBuf * 4, 8192 * count * 2)
-            val record = AudioRecord(
-                MediaRecorder.AudioSource.CAMCORDER,
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize,
-            )
-            if (record.state == AudioRecord.STATE_INITIALIZED) {
-                return record to count
-            }
-            record.release()
+        val sources = if (allowCompatibilityFallback) {
+            listOf(MediaRecorder.AudioSource.CAMCORDER, MediaRecorder.AudioSource.MIC)
+        } else {
+            listOf(MediaRecorder.AudioSource.CAMCORDER)
         }
 
+        for (source in sources) {
+            for ((channelMask, count) in candidateChannels) {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBuf <= 0) continue
+
+                val bufferSize = maxOf(minBuf * 4, 8192 * count * 2)
+                val record = AudioRecord(
+                    source,
+                    sampleRate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize,
+                )
+                if (record.state == AudioRecord.STATE_INITIALIZED) {
+                    return record to count
+                }
+                record.release()
+            }
+        }
+
+        if (!allowCompatibilityFallback) {
+            throw StrictCodecConfigException(
+                "CAMCORDER microphone source failed to initialize at $sampleRate Hz; compatibility MIC source is available.",
+            )
+        }
         throw IllegalStateException("Unable to initialize AudioRecord at $sampleRate Hz.")
     }
 
@@ -744,3 +787,5 @@ class VideoRecordingPipeline(
         private const val TAG = "LogCamRecorder"
     }
 }
+
+class StrictCodecConfigException(message: String) : IllegalStateException(message)
