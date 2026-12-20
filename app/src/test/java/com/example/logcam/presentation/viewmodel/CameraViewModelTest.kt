@@ -3,6 +3,7 @@ package com.example.logcam.presentation.viewmodel
 import android.graphics.SurfaceTexture
 import android.util.Size
 import com.example.logcam.core.error.AppFailure
+import com.example.logcam.core.error.FailureFallbackAction
 import com.example.logcam.domain.model.ActiveArrayBounds
 import com.example.logcam.domain.model.AudioEncoderCapability
 import com.example.logcam.domain.model.CameraCapabilities
@@ -13,8 +14,10 @@ import com.example.logcam.domain.model.CaptureTelemetry
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
+import com.example.logcam.domain.model.RecordingAspectRatio
 import com.example.logcam.domain.model.RecordingPhase
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import com.example.logcam.domain.model.VideoProfileKey
 import com.example.logcam.domain.model.WhiteBalanceMode
@@ -59,15 +62,20 @@ class CameraViewModelTest {
         override val recordingStatus = MutableStateFlow(RecordingStatus())
         override val appliedZoomRatio = MutableStateFlow(1.0f)
         override val usingOpticalTelephotoLens = MutableStateFlow(false)
+        override val effectiveLogEnabled = MutableStateFlow(true)
+        override val isTapFocusLocked = MutableStateFlow(false)
 
         var lastLogEnabled: Boolean = true
         var lastLogStrength: Float = 0.5f
+        var lastCompatFallback: Boolean = false
         var lastZoomRatio: Float = 1.0f
         var lastZoomAnimated: Boolean = true
         var lastManualControls: ManualControls = ManualControls()
         var startRecordingCount = 0
+        var lastAllowCompatRetry: Boolean = false
         var stopRecordingCount = 0
         var tapToFocusCalls = 0
+        var clearTapLockCalls = 0
         var lastVideoProfile: VideoProfileKey? = null
 
         override fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings) {}
@@ -77,6 +85,11 @@ class CameraViewModelTest {
         override fun updateLogSettings(enabled: Boolean, strength: Float) {
             lastLogEnabled = enabled
             lastLogStrength = strength
+            effectiveLogEnabled.value = enabled
+        }
+
+        override fun updateCompatibilityFallback(enabled: Boolean) {
+            lastCompatFallback = enabled
         }
 
         override fun setZoomRatio(zoomRatio: Float, animate: Boolean) {
@@ -92,14 +105,21 @@ class CameraViewModelTest {
 
         override fun triggerTapToFocus(normX: Float, normY: Float, displayRotationDegrees: Int) {
             tapToFocusCalls++
+            isTapFocusLocked.value = true
+        }
+
+        override fun clearTapToFocusLock() {
+            clearTapLockCalls++
+            isTapFocusLocked.value = false
         }
 
         override fun updateVideoProfile(profile: VideoProfileKey) {
             lastVideoProfile = profile
         }
 
-        override fun startRecording(displayRotationDegrees: Int) {
+        override fun startRecording(displayRotationDegrees: Int, allowCompatibilityRetry: Boolean) {
             startRecordingCount++
+            lastAllowCompatRetry = allowCompatibilityRetry
             recordingStatus.value = RecordingStatus(phase = RecordingPhase.RECORDING)
         }
 
@@ -280,10 +300,23 @@ class CameraViewModelTest {
         vm.onTapToFocus(0.5f, 0.5f)
         assertEquals(1, repo.tapToFocusCalls)
         assertNotNull(vm.uiState.value.tapFocusNormalized)
+        assertTrue(vm.uiState.value.isTapFocusLocked)
+
+        vm.clearTapFocusLock()
+        advanceUntilIdle()
+        assertEquals(1, repo.clearTapLockCalls)
+        assertFalse(vm.uiState.value.isTapFocusLocked)
+        assertNull(vm.uiState.value.tapFocusNormalized)
+
+        vm.onTapToFocus(0.4f, 0.4f)
+        assertEquals(2, repo.tapToFocusCalls)
+        assertTrue(vm.uiState.value.isTapFocusLocked)
 
         vm.setFocusMode(FocusMode.MANUAL)
         vm.onTapToFocus(0.3f, 0.3f)
-        assertEquals(1, repo.tapToFocusCalls)
+        assertEquals(2, repo.tapToFocusCalls)
+        assertFalse(vm.uiState.value.isTapFocusLocked)
+        assertNull(vm.uiState.value.tapFocusNormalized)
 
         vm.setManualFocusDistance(0.0f)
         assertEquals(0.0f, vm.uiState.value.settings.manualControls.focusDistance, 1e-4f)
@@ -380,5 +413,234 @@ class CameraViewModelTest {
         vm.setManualZoomRatio(6.0f)
         advanceUntilIdle()
         assertEquals(4.0f, repo.lastZoomRatio, 1e-4f)
+    }
+
+    @Test
+    fun compatibilityFallbackIsOptInAndProvidesExplicitRecoveryActions() = runTest {
+        val h264OnlyCaps = backCaps.copy(
+            cameraId = "3",
+            supportsToneCurve = false,
+            supportedVideoProfiles = listOf(
+                VideoProfileCapability(
+                    width = 1920,
+                    height = 1080,
+                    fps = 30,
+                    targetBitrateBps = 45_000_000,
+                    minBitrateBps = 1_000_000,
+                    maxBitrateBps = 50_000_000,
+                    encoderName = "c2.android.avc.encoder",
+                    supportsMainProfile8Bit = true,
+                    supportsVbrBitrateMode = true,
+                    codec = VideoCodec.H264,
+                ),
+            ),
+        )
+        val repo = FakeCameraRepository().apply {
+            activeCapabilities.value = h264OnlyCaps
+        }
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        vm.onPermissionsUpdated(PermissionState.GRANTED, PermissionState.GRANTED)
+        advanceUntilIdle()
+
+        // Strict default: preferred 4K30 HEVC is NOT silently downgraded to 1080p30 H.264.
+        assertFalse(vm.uiState.value.settings.allowCompatibilityFallback)
+        assertFalse(vm.uiState.value.isExactProfileSupported)
+        assertNull(vm.uiState.value.activeVideoProfile)
+
+        // Explicit fallback action switches profile and starts recording cleanly.
+        repo.failure.value = AppFailure(
+            code = "VIDEO_PROFILE_UNSUPPORTED",
+            message = "4K30 is unsupported",
+            fallbackAction = FailureFallbackAction.SWITCH_VIDEO_PROFILE,
+            fallbackActionLabel = "Switch to 1080p30 H264",
+        )
+        advanceUntilIdle()
+        vm.applyFailureFallbackAction()
+        advanceUntilIdle()
+
+        assertEquals(VideoProfileKey(1920, 1080, 30, VideoCodec.H264), vm.uiState.value.settings.preferredVideoProfile)
+        assertEquals(1, repo.startRecordingCount)
+
+        // Strict codec retry action performs one-shot compatibility retry.
+        repo.failure.value = AppFailure(
+            code = "RECORD_CODEC_STRICT_FAILED",
+            message = "Strict codec rejected",
+            fallbackAction = FailureFallbackAction.RETRY_RELAXED_CODEC,
+            fallbackActionLabel = "Retry Compat Encoding",
+        )
+        advanceUntilIdle()
+        vm.applyFailureFallbackAction()
+        advanceUntilIdle()
+        assertTrue(repo.lastAllowCompatRetry)
+
+        // Stop fake recording before changing format compatibility settings.
+        vm.toggleRecording {}
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isRecording)
+
+        // Explicit user opt-in enables automatic fallback when preferred profile is unsupported.
+        vm.selectVideoProfile(VideoProfileKey(1920, 1080, 30, VideoCodec.H264))
+        vm.setAllowCompatibilityFallback(true)
+        advanceUntilIdle()
+        assertTrue(repo.lastCompatFallback)
+        assertTrue(storage.stored.allowCompatibilityFallback)
+        assertNotNull(vm.uiState.value.activeVideoProfile)
+    }
+
+    @Test
+    fun zoomWheelOpensClosesScrubsAndRespectsDialAndCameraSwitches() = runTest {
+        val repo = FakeCameraRepository().apply {
+            availableCameras.value = listOf(backCaps, fixedFrontCaps)
+            activeCapabilities.value = backCaps
+        }
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        vm.onPermissionsUpdated(PermissionState.GRANTED, PermissionState.GRANTED)
+        advanceUntilIdle()
+
+        // Opening another dial closes itself cleanly when zoom wheel opens.
+        vm.toggleDial(ActiveControlDial.EXPOSURE)
+        assertEquals(ActiveControlDial.EXPOSURE, vm.uiState.value.activeDial)
+
+        vm.openZoomWheel()
+        assertTrue(vm.uiState.value.isZoomWheelOpen)
+        assertEquals(ActiveControlDial.NONE, vm.uiState.value.activeDial)
+
+        // Vertical drag scrubbing updates zoom immediately without animation lag.
+        vm.scrubZoomWheelBy(dragDeltaPx = -100f, wheelSpanPx = 200f)
+        advanceUntilIdle()
+        assertEquals(kotlin.math.sqrt(6.0f), repo.lastZoomRatio, 1e-4f)
+        assertFalse(repo.lastZoomAnimated)
+        assertEquals(kotlin.math.sqrt(6.0f), storage.stored.zoomRatio, 1e-4f)
+
+        // Opening a bottom dial closes the zoom wheel.
+        vm.toggleDial(ActiveControlDial.ZOOM)
+        assertEquals(ActiveControlDial.ZOOM, vm.uiState.value.activeDial)
+        assertFalse(vm.uiState.value.isZoomWheelOpen)
+
+        // Re-opening wheel then closing it or switching camera dismisses it cleanly.
+        vm.openZoomWheel()
+        assertTrue(vm.uiState.value.isZoomWheelOpen)
+        vm.closeZoomWheel()
+        assertFalse(vm.uiState.value.isZoomWheelOpen)
+
+        vm.openZoomWheel()
+        assertTrue(vm.uiState.value.isZoomWheelOpen)
+        vm.switchCamera()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isZoomWheelOpen)
+        assertEquals(1.0f, vm.uiState.value.settings.zoomRatio, 1e-4f)
+    }
+
+    @Test
+    fun hudHideToggleHidesOverlaysAndClosesOpenDialsAndZoomWheel() = runTest {
+        val repo = FakeCameraRepository().apply {
+            availableCameras.value = listOf(backCaps, fixedFrontCaps)
+            activeCapabilities.value = backCaps
+        }
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        vm.onPermissionsUpdated(PermissionState.GRANTED, PermissionState.GRANTED)
+        advanceUntilIdle()
+
+        vm.toggleDial(ActiveControlDial.EXPOSURE)
+        assertEquals(ActiveControlDial.EXPOSURE, vm.uiState.value.activeDial)
+
+        vm.toggleHudHidden()
+        assertTrue(vm.uiState.value.isHudHidden)
+        assertEquals(ActiveControlDial.NONE, vm.uiState.value.activeDial)
+        assertFalse(vm.uiState.value.isZoomWheelOpen)
+
+        vm.showHud()
+        assertFalse(vm.uiState.value.isHudHidden)
+
+        vm.openZoomWheel()
+        assertTrue(vm.uiState.value.isZoomWheelOpen)
+        vm.toggleHudHidden()
+        assertTrue(vm.uiState.value.isHudHidden)
+        assertFalse(vm.uiState.value.isZoomWheelOpen)
+    }
+
+    @Test
+    fun aspectRatioSelectionUpdatesProfileAndStaysLockedWhileRecording() = runTest {
+        val multiRatioCaps = backCaps.copy(
+            supportedVideoProfiles = backCaps.supportedVideoProfiles + listOf(
+                VideoProfileCapability(
+                    width = 2320,
+                    height = 1044,
+                    fps = 30,
+                    targetBitrateBps = 50_000_000,
+                    minBitrateBps = 1_000_000,
+                    maxBitrateBps = 60_000_000,
+                    encoderName = "c2.mtk.hevc.encoder",
+                    supportsMainProfile8Bit = true,
+                    supportsVbrBitrateMode = true,
+                    codec = VideoCodec.HEVC,
+                ),
+                VideoProfileCapability(
+                    width = 1920,
+                    height = 1440,
+                    fps = 30,
+                    targetBitrateBps = 55_000_000,
+                    minBitrateBps = 1_000_000,
+                    maxBitrateBps = 60_000_000,
+                    encoderName = "c2.mtk.hevc.encoder",
+                    supportsMainProfile8Bit = true,
+                    supportsVbrBitrateMode = true,
+                    codec = VideoCodec.HEVC,
+                ),
+                VideoProfileCapability(
+                    width = 1440,
+                    height = 1440,
+                    fps = 30,
+                    targetBitrateBps = 45_000_000,
+                    minBitrateBps = 1_000_000,
+                    maxBitrateBps = 60_000_000,
+                    encoderName = "c2.mtk.hevc.encoder",
+                    supportsMainProfile8Bit = true,
+                    supportsVbrBitrateMode = true,
+                    codec = VideoCodec.HEVC,
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(
+                RecordingAspectRatio.RATIO_16_9,
+                RecordingAspectRatio.RATIO_FULL,
+                RecordingAspectRatio.RATIO_4_3,
+                RecordingAspectRatio.RATIO_1_1,
+            ),
+            multiRatioCaps.supportedAspectRatios,
+        )
+
+        val repo = FakeCameraRepository().apply {
+            activeCapabilities.value = multiRatioCaps
+        }
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        vm.onPermissionsUpdated(PermissionState.GRANTED, PermissionState.GRANTED)
+        advanceUntilIdle()
+
+        assertEquals(RecordingAspectRatio.RATIO_16_9, vm.uiState.value.activeAspectRatio)
+
+        vm.selectAspectRatio(RecordingAspectRatio.RATIO_FULL)
+        advanceUntilIdle()
+        assertEquals(RecordingAspectRatio.RATIO_FULL, vm.uiState.value.activeAspectRatio)
+        assertEquals(VideoProfileKey(2320, 1044, 30, VideoCodec.HEVC), repo.lastVideoProfile)
+        assertEquals(VideoProfileKey(2320, 1044, 30, VideoCodec.HEVC), storage.stored.preferredVideoProfile)
+
+        vm.selectAspectRatio(RecordingAspectRatio.RATIO_4_3)
+        advanceUntilIdle()
+        assertEquals(RecordingAspectRatio.RATIO_4_3, vm.uiState.value.activeAspectRatio)
+        assertEquals(VideoProfileKey(1920, 1440, 30, VideoCodec.HEVC), repo.lastVideoProfile)
+
+        // Ratio changes are locked while recording.
+        vm.toggleRecording {}
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isRecording)
+        vm.selectAspectRatio(RecordingAspectRatio.RATIO_1_1)
+        advanceUntilIdle()
+        assertEquals(RecordingAspectRatio.RATIO_4_3, vm.uiState.value.activeAspectRatio)
     }
 }

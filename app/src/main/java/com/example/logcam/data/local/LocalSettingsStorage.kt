@@ -6,6 +6,7 @@ import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
+import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileKey
 import com.example.logcam.domain.model.WhiteBalanceMode
 
@@ -18,14 +19,16 @@ class LocalSettingsStorage(context: Context) {
         val logStrength = prefs.getFloat(KEY_LOG_STRENGTH, CameraSettings.DEFAULT_STRENGTH)
             .coerceIn(0f, 1f)
         val zoomRatio = prefs.getFloat(KEY_ZOOM_RATIO, CameraSettings.DEFAULT_ZOOM_RATIO)
-            .takeIf { it.isFinite() && it >= 1f }
+            .takeIf { it.isFinite() && it > 0f }
             ?: CameraSettings.DEFAULT_ZOOM_RATIO
 
         val videoProfile = VideoProfileKey(
             width = prefs.getInt(KEY_VIDEO_WIDTH, VideoProfileKey.UHD_4K_30.width),
             height = prefs.getInt(KEY_VIDEO_HEIGHT, VideoProfileKey.UHD_4K_30.height),
             fps = prefs.getInt(KEY_VIDEO_FPS, VideoProfileKey.UHD_4K_30.fps),
+            codec = VideoCodec.fromWire(prefs.getString(KEY_VIDEO_CODEC, null)),
         )
+        val allowCompatFallback = prefs.getBoolean(KEY_ALLOW_COMPAT_FALLBACK, false)
 
         val iso = if (prefs.contains(KEY_ISO)) prefs.getInt(KEY_ISO, ManualControls.DEFAULT_ISO) else null
         val loadedAe = ExposureMode.fromWire(prefs.getString(KEY_AE_MODE, null))
@@ -52,6 +55,7 @@ class LocalSettingsStorage(context: Context) {
             logStrength = logStrength,
             zoomRatio = zoomRatio,
             preferredVideoProfile = videoProfile,
+            allowCompatibilityFallback = allowCompatFallback,
             manualControls = manualControls,
         )
     }
@@ -65,6 +69,8 @@ class LocalSettingsStorage(context: Context) {
             putInt(KEY_VIDEO_WIDTH, settings.preferredVideoProfile.width)
             putInt(KEY_VIDEO_HEIGHT, settings.preferredVideoProfile.height)
             putInt(KEY_VIDEO_FPS, settings.preferredVideoProfile.fps)
+            putString(KEY_VIDEO_CODEC, settings.preferredVideoProfile.codec.wireValue)
+            putBoolean(KEY_ALLOW_COMPAT_FALLBACK, settings.allowCompatibilityFallback)
             putString(KEY_AE_MODE, settings.manualControls.aeMode.wireValue)
             putInt(KEY_EV_COMP_INDEX, settings.manualControls.evCompensationIndex)
             if (settings.manualControls.iso != null) {
@@ -90,6 +96,8 @@ class LocalSettingsStorage(context: Context) {
         const val KEY_VIDEO_WIDTH = "video_width"
         const val KEY_VIDEO_HEIGHT = "video_height"
         const val KEY_VIDEO_FPS = "video_fps"
+        const val KEY_VIDEO_CODEC = "video_codec"
+        const val KEY_ALLOW_COMPAT_FALLBACK = "allow_compat_fallback"
         const val KEY_AE_MODE = "ae_mode"
         const val KEY_EV_COMP_INDEX = "ev_comp_index"
         const val KEY_ISO = "iso"

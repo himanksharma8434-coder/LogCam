@@ -6,6 +6,12 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+data class ZoomWheelTick(
+    val ratio: Float,
+    val isMajor: Boolean,
+    val label: String?,
+)
+
 object ZoomHelper {
     const val ZOOM_1X = 1.0f
     const val ZOOM_2X = 2.0f
@@ -117,6 +123,64 @@ object ZoomHelper {
             }
         }
         return stops
+    }
+
+    /**
+     * Adjusts zoom ratio logarithmically from vertical wheel drag pixels ([dragDeltaPx] < 0 zooms in).
+     */
+    fun scrubZoomByDragDelta(
+        currentZoom: Float,
+        dragDeltaPx: Float,
+        wheelSpanPx: Float,
+        minZoom: Float,
+        maxZoom: Float,
+    ): Float {
+        if (wheelSpanPx <= 1f || !dragDeltaPx.isFinite()) {
+            return clampZoomRatio(currentZoom, minZoom..maxZoom)
+        }
+        val currentFraction = zoomRatioToSliderFraction(currentZoom, minZoom, maxZoom)
+        val nextFraction = (currentFraction - dragDeltaPx / wheelSpanPx).coerceIn(0f, 1f)
+        return sliderFractionToZoomRatio(nextFraction, minZoom, maxZoom)
+    }
+
+    fun buildZoomWheelTicks(
+        minZoom: Float,
+        maxZoom: Float,
+    ): List<ZoomWheelTick> {
+        val safeMin = minZoom.coerceAtLeast(0.1f)
+        val safeMax = maxZoom.coerceAtLeast(safeMin)
+        val ticks = mutableListOf<ZoomWheelTick>()
+
+        if (safeMin <= 0.85f) {
+            ticks.add(
+                ZoomWheelTick(
+                    ratio = safeMin,
+                    isMajor = true,
+                    label = String.format(java.util.Locale.US, "%.1fx", safeMin),
+                ),
+            )
+            if (safeMin < 0.78f) {
+                ticks.add(ZoomWheelTick(ratio = 0.8f, isMajor = false, label = null))
+            }
+        }
+
+        val candidates = listOf(
+            1.0f, 1.2f, 1.4f, 1.6f, 1.8f,
+            2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f, 5.5f, 6.0f,
+        )
+        for (value in candidates) {
+            if (value < safeMin - 0.01f || value > safeMax + 0.01f) continue
+            val roundedInt = value.roundToInt().toFloat()
+            val isWhole = abs(value - roundedInt) < 0.01f
+            ticks.add(
+                ZoomWheelTick(
+                    ratio = value.coerceIn(safeMin, safeMax),
+                    isMajor = isWhole,
+                    label = if (isWhole) "${value.roundToInt()}x" else null,
+                ),
+            )
+        }
+        return ticks
     }
 
     fun computeZoomCropBounds(
