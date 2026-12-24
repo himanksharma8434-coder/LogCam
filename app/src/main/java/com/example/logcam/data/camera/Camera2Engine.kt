@@ -3,6 +3,7 @@ package com.example.logcam.data.camera
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -21,6 +22,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
@@ -37,6 +39,7 @@ import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraLifecycleState
 import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.CaptureTelemetry
+import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
@@ -56,10 +59,13 @@ import java.util.concurrent.Executor
 class Camera2Engine(
     private val context: Context,
 ) {
+    private val isDebuggableBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val cameraThread = HandlerThread("LogCamCameraThread").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { command -> cameraHandler.post(command) }
+    private val sensorTimestampTracker = SensorTimestampTracker()
 
     private val _lifecycleState = MutableStateFlow(CameraLifecycleState.IDLE)
     val lifecycleState: StateFlow<CameraLifecycleState> = _lifecycleState.asStateFlow()
@@ -93,6 +99,9 @@ class Camera2Engine(
 
     private val _isTapFocusLocked = MutableStateFlow(false)
     val isTapFocusLocked: StateFlow<Boolean> = _isTapFocusLocked.asStateFlow()
+
+    private val _perfMetrics = MutableStateFlow(DebugPerfMetrics())
+    val perfMetrics: StateFlow<DebugPerfMetrics> = _perfMetrics.asStateFlow()
 
     // Camera-thread owned state.
     private var discoveredCameras: List<InternalCameraInfo> = emptyList()
@@ -136,6 +145,8 @@ class Camera2Engine(
     private var lastReportedFocusDistance: Float? = null
     private var lastColorTransform: ColorSpaceTransform? = null
     private var lastTelemetryEmitElapsedMs: Long = 0L
+    private var lastPerfEmitElapsedMs: Long = 0L
+    private var lastPerfLogElapsedMs: Long = 0L
 
     private val recordingTicker = object : Runnable {
         override fun run() {
@@ -180,6 +191,17 @@ class Camera2Engine(
             }
 
             val now = SystemClock.elapsedRealtime()
+            if (isDebuggableBuild) {
+                val expectedFps = if (recordingPipeline != null) activeRecordFps else 30
+                result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { sensorTs ->
+                    sensorTimestampTracker.recordFrame(sensorTs, expectedFps)
+                }
+                if (now - lastPerfEmitElapsedMs >= 500L) {
+                    lastPerfEmitElapsedMs = now
+                    emitPerfSnapshotLocked(now)
+                }
+            }
+
             if (now - lastTelemetryEmitElapsedMs >= 160L) {
                 lastTelemetryEmitElapsedMs = now
                 val kelvinEstimate = when {
@@ -720,6 +742,7 @@ class Camera2Engine(
                         return@recreateCaptureSessionLocked
                     }
                     try {
+                        sensorTimestampTracker.reset()
                         pipeline.startEncoding()
                         applyPreviewRequestLocked(includeEncoder = true)
                         recordingStartElapsedMs = SystemClock.elapsedRealtime()
@@ -848,6 +871,10 @@ class Camera2Engine(
 
         val savedName = pipeline.stopAndFinalize()
         recordingPipeline = null
+        if (isDebuggableBuild) {
+            sensorTimestampTracker.reset()
+            emitPerfSnapshotLocked(SystemClock.elapsedRealtime())
+        }
 
         _recordingStatus.value = RecordingStatus(
             phase = RecordingPhase.IDLE,
@@ -903,6 +930,7 @@ class Camera2Engine(
         }
 
         closeCameraResourcesLocked()
+        sensorTimestampTracker.reset()
         val generation = ++openGeneration
 
         try {
@@ -1522,6 +1550,47 @@ class Camera2Engine(
         CaptureResult.CONTROL_AWB_STATE_LOCKED -> "LOCKED"
         CaptureResult.CONTROL_AWB_STATE_SEARCHING -> "SEARCHING"
         else -> "INACTIVE"
+    }
+
+    private fun emitPerfSnapshotLocked(nowElapsedMs: Long) {
+        val sensorStats = sensorTimestampTracker.snapshot()
+        val recStats = recordingPipeline?.perfSnapshot()
+        val thermalCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            powerManager?.currentThermalStatus ?: -1
+        } else {
+            -1
+        }
+        val thermalLabel = DebugPerfMetrics.formatThermalStatus(thermalCode)
+        val updated = _perfMetrics.value.copy(
+            previewFps = sensorStats.previewFps,
+            lastFrameGapMs = sensorStats.lastFrameGapMs,
+            maxFrameGapMs = sensorStats.maxFrameGapMs,
+            sensorDroppedFrames = sensorStats.droppedFrames,
+            expectedFps = sensorStats.expectedFps,
+            encoderQueueDepth = recStats?.encoderQueueDepth ?: 0,
+            lastMuxerWriteMs = recStats?.lastMuxerWriteMs ?: 0f,
+            avgMuxerWriteMs = recStats?.avgMuxerWriteMs ?: 0f,
+            maxMuxerWriteMs = recStats?.maxMuxerWriteMs ?: 0f,
+            thermalStatusCode = thermalCode,
+            thermalStatusLabel = thermalLabel,
+        )
+        _perfMetrics.value = updated
+
+        if (nowElapsedMs - lastPerfLogElapsedMs >= 2_000L) {
+            lastPerfLogElapsedMs = nowElapsedMs
+            val activeLabel = activeCameraInfo?.publicCapabilities?.profileFor(preferredVideoProfile)?.label
+                ?: preferredVideoProfile.label
+            Log.i(
+                "LogCamPerf",
+                "fps=${"%.1f".format(updated.previewFps)} " +
+                    "gapMs=${"%.1f".format(updated.lastFrameGapMs)}/${"%.1f".format(updated.maxFrameGapMs)} " +
+                    "drop=${updated.sensorDroppedFrames} " +
+                    "encQ=${updated.encoderQueueDepth} " +
+                    "muxMs=${"%.2f".format(updated.lastMuxerWriteMs)}/${"%.2f".format(updated.maxMuxerWriteMs)} " +
+                    "thermal=$thermalLabel rec=${recordingPipeline != null} " +
+                    "mode=$activeLabel log=$logEnabled",
+            )
+        }
     }
 
     private fun mapAfState(state: Int?): String = when (state) {
