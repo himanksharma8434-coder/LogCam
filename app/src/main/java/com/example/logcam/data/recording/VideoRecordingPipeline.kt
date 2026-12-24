@@ -20,7 +20,15 @@ import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+data class RecordingPerfSnapshot(
+    val encoderQueueDepth: Int = 0,
+    val lastMuxerWriteMs: Float = 0f,
+    val avgMuxerWriteMs: Float = 0f,
+    val maxMuxerWriteMs: Float = 0f,
+)
 
 /**
  * Coordinates hardware HEVC video encoding, 48 kHz AAC audio capture/encoding,
@@ -78,6 +86,23 @@ class VideoRecordingPipeline(
     private val pendingVideoSamples = ArrayDeque<PendingSample>()
     private val pendingAudioSamples = ArrayDeque<PendingSample>()
     private val reusableMuxerBufferInfo = MediaCodec.BufferInfo()
+
+    private val currentQueueDepth = AtomicInteger(0)
+    private val lastMuxerWriteNs = AtomicLong(0L)
+    private val maxMuxerWriteNs = AtomicLong(0L)
+    private val totalMuxerWriteNs = AtomicLong(0L)
+    private val muxerWriteCount = AtomicLong(0L)
+
+    fun perfSnapshot(): RecordingPerfSnapshot {
+        val count = muxerWriteCount.get()
+        val avgNs = if (count > 0L) totalMuxerWriteNs.get().toDouble() / count.toDouble() else 0.0
+        return RecordingPerfSnapshot(
+            encoderQueueDepth = currentQueueDepth.get(),
+            lastMuxerWriteMs = lastMuxerWriteNs.get() / 1_000_000f,
+            avgMuxerWriteMs = (avgNs / 1_000_000.0).toFloat(),
+            maxMuxerWriteMs = maxMuxerWriteNs.get() / 1_000_000f,
+        )
+    }
 
     val displayName: String?
         get() = output?.displayName
@@ -543,6 +568,7 @@ class VideoRecordingPipeline(
                 val copy = ByteArray(info.size)
                 buffer.get(copy)
                 pendingVideoSamples.addLast(PendingSample(copy, info.presentationTimeUs, info.flags))
+                currentQueueDepth.set(pendingVideoSamples.size + pendingAudioSamples.size)
                 return
             }
 
@@ -562,6 +588,7 @@ class VideoRecordingPipeline(
                     pendingAudioSamples.removeFirst()
                 }
                 pendingAudioSamples.addLast(PendingSample(copy, info.presentationTimeUs, info.flags))
+                currentQueueDepth.set(pendingVideoSamples.size + pendingAudioSamples.size)
                 return
             }
             val muxer = output?.muxer ?: return
@@ -586,6 +613,7 @@ class VideoRecordingPipeline(
             }
             writeSampleSafely(muxer, videoTrackIndex, ByteBuffer.wrap(sample.data), bi)
             writtenVideoFrames++
+            currentQueueDepth.set(pendingVideoSamples.size + pendingAudioSamples.size)
         }
     }
 
@@ -601,6 +629,7 @@ class VideoRecordingPipeline(
             }
             writeSampleSafely(muxer, audioTrackIndex, ByteBuffer.wrap(sample.data), bi)
             writtenAudioFrames++
+            currentQueueDepth.set(pendingVideoSamples.size + pendingAudioSamples.size)
         }
     }
 
@@ -680,11 +709,21 @@ class VideoRecordingPipeline(
         buffer: ByteBuffer,
         info: MediaCodec.BufferInfo,
     ) {
+        val startNs = SystemClock.elapsedRealtimeNanos()
         try {
             muxer.writeSampleData(trackIndex, buffer, info)
         } catch (e: Exception) {
             if (lowStorageNotified.compareAndSet(false, true)) {
                 onStorageLow("Storage write failed (${e.message ?: "disk full"}). Stopping safely.")
+            }
+        } finally {
+            val dt = (SystemClock.elapsedRealtimeNanos() - startNs).coerceAtLeast(0L)
+            lastMuxerWriteNs.set(dt)
+            totalMuxerWriteNs.addAndGet(dt)
+            muxerWriteCount.incrementAndGet()
+            var prev = maxMuxerWriteNs.get()
+            while (dt > prev && !maxMuxerWriteNs.compareAndSet(prev, dt)) {
+                prev = maxMuxerWriteNs.get()
             }
         }
     }
