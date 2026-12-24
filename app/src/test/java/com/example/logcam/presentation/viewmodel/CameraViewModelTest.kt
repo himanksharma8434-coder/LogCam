@@ -11,6 +11,7 @@ import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraLifecycleState
 import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.CaptureTelemetry
+import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
@@ -64,6 +65,7 @@ class CameraViewModelTest {
         override val usingOpticalTelephotoLens = MutableStateFlow(false)
         override val effectiveLogEnabled = MutableStateFlow(true)
         override val isTapFocusLocked = MutableStateFlow(false)
+        override val perfMetrics = MutableStateFlow(DebugPerfMetrics())
 
         var lastLogEnabled: Boolean = true
         var lastLogStrength: Float = 0.5f

@@ -8,6 +8,7 @@ import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraLifecycleState
 import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.CaptureTelemetry
+import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingStatus
 import com.example.logcam.domain.model.VideoProfileKey
@@ -28,6 +29,7 @@ class CameraRepositoryImpl(
     override val usingOpticalTelephotoLens: StateFlow<Boolean> = engine.usingOpticalTelephotoLens
     override val effectiveLogEnabled: StateFlow<Boolean> = engine.effectiveLogEnabled
     override val isTapFocusLocked: StateFlow<Boolean> = engine.isTapFocusLocked
+    override val perfMetrics: StateFlow<DebugPerfMetrics> = engine.perfMetrics
 
     override fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings) {
         engine.attachSurfaceAndOpen(surfaceTexture, settings)

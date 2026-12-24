@@ -7,6 +7,7 @@ import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraLifecycleState
 import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.CaptureTelemetry
+import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingStatus
 import com.example.logcam.domain.model.VideoProfileKey
@@ -24,6 +25,7 @@ interface CameraRepository {
     val usingOpticalTelephotoLens: StateFlow<Boolean>
     val effectiveLogEnabled: StateFlow<Boolean>
     val isTapFocusLocked: StateFlow<Boolean>
+    val perfMetrics: StateFlow<DebugPerfMetrics>
 
     fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings)
     fun detachSurface()
