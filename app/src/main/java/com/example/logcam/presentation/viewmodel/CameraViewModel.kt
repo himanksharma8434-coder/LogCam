@@ -8,6 +8,7 @@ import com.example.logcam.core.error.FailureFallbackAction
 import com.example.logcam.data.camera.ZoomHelper
 import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraSettings
+import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
@@ -35,6 +36,9 @@ class CameraViewModel(
         CameraUiState(settings = settingsRepository.load())
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private val _debugPerfMetrics = MutableStateFlow(DebugPerfMetrics())
+    val debugPerfMetrics: StateFlow<DebugPerfMetrics> = _debugPerfMetrics.asStateFlow()
 
     private var surfaceTextureRef: SurfaceTexture? = null
     private var lastShownSavedName: String? = null
@@ -137,6 +141,32 @@ class CameraViewModel(
                 }
             }
             .launchIn(viewModelScope)
+
+        cameraRepository.perfMetrics
+            .onEach { camPerf ->
+                _debugPerfMetrics.update { current ->
+                    camPerf.copy(
+                        uiLastFrameMs = current.uiLastFrameMs,
+                        uiAvgFrameMs = current.uiAvgFrameMs,
+                        uiP95FrameMs = current.uiP95FrameMs,
+                        uiSlowFramePct = current.uiSlowFramePct,
+                        uiTotalFrames = current.uiTotalFrames,
+                    )
+                }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    fun updateUiFrameStats(stats: UiFrameStats) {
+        _debugPerfMetrics.update { current ->
+            current.copy(
+                uiLastFrameMs = stats.lastFrameMs,
+                uiAvgFrameMs = stats.avgFrameMs,
+                uiP95FrameMs = stats.p95FrameMs,
+                uiSlowFramePct = stats.slowFramePct,
+                uiTotalFrames = stats.totalFrames,
+            )
+        }
     }
 
     fun onPermissionsUpdated(
