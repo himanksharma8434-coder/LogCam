@@ -10,8 +10,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
+import android.view.FrameMetrics
 import android.view.Surface
+import android.view.Window
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,12 +37,18 @@ import com.example.logcam.presentation.ui.LogCamScreen
 import com.example.logcam.presentation.ui.theme.LogCamTheme
 import com.example.logcam.presentation.viewmodel.CameraViewModel
 import com.example.logcam.presentation.viewmodel.PermissionState
+import com.example.logcam.presentation.viewmodel.UiFrameMetricsTracker
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     private var displayManager: DisplayManager? = null
     private var lastRotationDegrees: Int = -1
     private var askedInitialPermissions = false
+    private val uiFrameTracker = UiFrameMetricsTracker()
+    private var frameMetricsListener: Window.OnFrameMetricsAvailableListener? = null
+    private var lastUiPerfDispatchMs = 0L
+    private var lastUiPerfLogMs = 0L
 
     private val cameraViewModel: CameraViewModel by viewModels {
         object : ViewModelProvider.Factory {
@@ -126,6 +136,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        attachDebugFrameMetricsListener()
     }
 
     override fun onResume() {
@@ -181,9 +192,45 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        frameMetricsListener?.let { listener ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                window.removeOnFrameMetricsAvailableListener(listener)
+            }
+        }
+        frameMetricsListener = null
         displayManager?.unregisterDisplayListener(displayListener)
         displayManager = null
         super.onDestroy()
+    }
+
+    private fun attachDebugFrameMetricsListener() {
+        if (!BuildConfig.DEBUG || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val listener = Window.OnFrameMetricsAvailableListener { _, frameMetrics, _ ->
+            val totalNs = frameMetrics.getMetric(FrameMetrics.TOTAL_DURATION)
+            uiFrameTracker.recordFrameDurationNs(totalNs)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUiPerfDispatchMs >= 500L) {
+                lastUiPerfDispatchMs = now
+                val stats = uiFrameTracker.snapshot()
+                cameraViewModel.updateUiFrameStats(stats)
+                if (now - lastUiPerfLogMs >= 2_000L) {
+                    lastUiPerfLogMs = now
+                    Log.i(
+                        "LogCamUiPerf",
+                        String.format(
+                            Locale.US,
+                            "avg=%.2fms p95=%.2fms slowPct=%.1f%% frames=%d",
+                            stats.avgFrameMs,
+                            stats.p95FrameMs,
+                            stats.slowFramePct,
+                            stats.totalFrames,
+                        ),
+                    )
+                }
+            }
+        }
+        frameMetricsListener = listener
+        window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
     }
 
     private fun syncPermissionsOnLaunch() {
