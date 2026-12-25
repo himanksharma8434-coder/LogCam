@@ -43,6 +43,9 @@ import com.example.logcam.domain.model.CameraLifecycleState
 import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.presentation.ui.components.CameraPreviewSurface
 import com.example.logcam.presentation.ui.components.ControlDialPanel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.logcam.BuildConfig
+import com.example.logcam.presentation.ui.components.DebugPerfPanel
 import com.example.logcam.presentation.ui.components.LiquidGlassButton
 import com.example.logcam.presentation.ui.components.PermissionErrorOverlay
 import com.example.logcam.presentation.ui.components.RecordingTimeBadge
@@ -294,6 +297,16 @@ fun LogCamScreen(
                         onZoomPresetSelect = viewModel::setZoomPreset,
                         onManualZoomChange = viewModel::setManualZoomRatio,
                         onToggleCompatibilityFallback = viewModel::setAllowCompatibilityFallback,
+                    )
+                }
+
+                if (BuildConfig.DEBUG) {
+                    val perfMetrics by viewModel.debugPerfMetrics.collectAsStateWithLifecycle()
+                    DebugPerfPanel(
+                        metrics = perfMetrics,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 34.dp, end = 86.dp),
                     )
                 }
             }
