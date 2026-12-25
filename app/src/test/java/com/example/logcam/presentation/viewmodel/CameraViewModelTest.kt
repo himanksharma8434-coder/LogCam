@@ -645,4 +645,47 @@ class CameraViewModelTest {
         advanceUntilIdle()
         assertEquals(RecordingAspectRatio.RATIO_4_3, vm.uiState.value.activeAspectRatio)
     }
+
+    @Test
+    fun `debugPerfMetrics merges camera perf updates with UI frame stats`() = runTest {
+        val repo = FakeCameraRepository()
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        advanceUntilIdle()
+
+        vm.updateUiFrameStats(
+            UiFrameStats(
+                lastFrameMs = 12.5f,
+                avgFrameMs = 10.2f,
+                p95FrameMs = 15.8f,
+                slowFramePct = 1.5f,
+                totalFrames = 120,
+            ),
+        )
+        assertEquals(12.5f, vm.debugPerfMetrics.value.uiLastFrameMs, 0.001f)
+        assertEquals(120, vm.debugPerfMetrics.value.uiTotalFrames)
+
+        repo.perfMetrics.value = DebugPerfMetrics(
+            previewFps = 29.9f,
+            lastFrameGapMs = 33.4f,
+            maxFrameGapMs = 36.1f,
+            sensorDroppedFrames = 0,
+            expectedFps = 30,
+            encoderQueueDepth = 2,
+            lastMuxerWriteMs = 1.4f,
+            avgMuxerWriteMs = 1.1f,
+            maxMuxerWriteMs = 3.2f,
+            thermalStatusCode = 1,
+            thermalStatusLabel = "LIGHT",
+        )
+        advanceUntilIdle()
+
+        val merged = vm.debugPerfMetrics.value
+        assertEquals(29.9f, merged.previewFps, 0.01f)
+        assertEquals("LIGHT", merged.thermalStatusLabel)
+        assertEquals(2, merged.encoderQueueDepth)
+        assertEquals(10.2f, merged.uiAvgFrameMs, 0.001f)
+        assertEquals(15.8f, merged.uiP95FrameMs, 0.001f)
+        assertEquals(120, merged.uiTotalFrames)
+    }
 }
