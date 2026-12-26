@@ -72,4 +72,34 @@ class SensorTimestampTrackerTest {
         assertEquals("SHUTDOWN", DebugPerfMetrics.formatThermalStatus(6, Build.VERSION_CODES.Q))
         assertEquals("UNKNOWN(99)", DebugPerfMetrics.formatThermalStatus(99, Build.VERSION_CODES.Q))
     }
+
+    @Test
+    fun `ignores non-positive or backwards timestamps and handles 60fps window wrap`() {
+        val tracker = SensorTimestampTracker(windowSize = 4)
+        val interval60Ns = 16_666_666L
+        var ts = 5_000_000_000L
+
+        tracker.recordFrame(0L, expectedFps = 60)
+        tracker.recordFrame(-100L, expectedFps = 60)
+        assertEquals(0f, tracker.snapshot().previewFps, 0.001f)
+
+        // Seed one spike > 1.5x at 60fps (~25ms threshold), then wrap the 4-frame window cleanly
+        tracker.recordFrame(ts, expectedFps = 60)
+        ts += 30_000_000L
+        tracker.recordFrame(ts, expectedFps = 60)
+        // Out-of-order / duplicate timestamp must be ignored rather than corrupting avg FPS
+        tracker.recordFrame(ts - 1_000_000L, expectedFps = 60)
+        assertEquals(1, tracker.snapshot().droppedFrames)
+
+        // Refill the 4-slot rolling buffer with steady 60fps intervals (reset monotonic cursor from ts - 1ms)
+        ts += interval60Ns + 1_000_000L
+        repeat(5) {
+            tracker.recordFrame(ts, expectedFps = 60)
+            ts += interval60Ns
+        }
+        val stats = tracker.snapshot()
+        assertEquals(60.0f, stats.previewFps, 0.25f)
+        assertEquals(60, stats.expectedFps)
+        assertEquals(1, stats.droppedFrames)
+    }
 }
