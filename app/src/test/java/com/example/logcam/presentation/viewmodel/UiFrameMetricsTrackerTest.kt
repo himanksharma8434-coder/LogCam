@@ -52,4 +52,20 @@ class UiFrameMetricsTrackerTest {
         assertEquals(0f, stats.p95FrameMs, 0.001f)
         assertEquals(0f, stats.slowFramePct, 0.001f)
     }
+
+    @Test
+    fun `ignores non-positive durations and enforces strict slow frame boundary`() {
+        val tracker = UiFrameMetricsTracker(windowSize = 10, slowThresholdNs = 16_666_667L)
+        tracker.recordFrameDurationNs(0L)
+        tracker.recordFrameDurationNs(-5_000_000L)
+        assertEquals(0, tracker.snapshot().totalFrames)
+
+        tracker.recordFrameDurationNs(16_666_667L) // exact boundary -> NOT slow (> threshold)
+        assertEquals(0.0f, tracker.snapshot().slowFramePct, 0.01f)
+
+        tracker.recordFrameDurationNs(16_666_668L) // strictly > threshold -> slow
+        val stats = tracker.snapshot()
+        assertEquals(2, stats.totalFrames)
+        assertEquals(50.0f, stats.slowFramePct, 0.01f)
+    }
 }
