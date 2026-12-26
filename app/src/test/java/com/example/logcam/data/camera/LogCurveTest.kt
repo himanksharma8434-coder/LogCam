@@ -75,4 +75,19 @@ class LogCurveTest {
             LogCurve.samplePoints(0.5f, 1)
         }
     }
+
+    @Test
+    fun evaluate_clampsOutOfRangeInputsAndHandlesMinimumTwoPointCurve() {
+        assertEquals(0f, LogCurve.evaluate(-0.5f, 0.5f), eps)
+        assertEquals(1f, LogCurve.evaluate(1.8f, 0.5f), eps)
+        assertEquals(LogCurve.srgb(0.3f), LogCurve.evaluate(0.3f, -2f), eps)
+        assertEquals(LogCurve.log(0.3f), LogCurve.evaluate(0.3f, 3f), eps)
+
+        val minCurve = LogCurve.samplePoints(strength = 0.7f, maxDevicePoints = 2)
+        assertEquals(4, minCurve.size)
+        assertEquals(0f, minCurve[0], eps)
+        assertEquals(0f, minCurve[1], eps)
+        assertEquals(1f, minCurve[2], eps)
+        assertEquals(1f, minCurve[3], eps)
+    }
 }
