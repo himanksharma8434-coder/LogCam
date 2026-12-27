@@ -46,6 +46,8 @@ $$y(x) = (1 - s)\,\mathrm{srgb}(x) + s\,\mathrm{log}(x)$$
 - Points are sampled non-linearly ($x = t^2$) so tonal precision is denser in the shadows near black, up to `min(64, TONEMAP_MAX_CURVE_POINTS)`.
 - Strength (`0%–100%`) can be toggled or adjusted live before recording and is **locked while recording** so tone response stays uniform across a clip.
 
+![LogCurve Transfer Function](docs/images/logcurve_transfer.png)
+
 ### 2. Camera2 control & smooth zoom pipeline (`Camera2Engine`)
 All Camera2 device open/close operations, capture session creation, and repeating capture requests run off the main thread on `LogCamCameraThread` (`HandlerThread`):
 
