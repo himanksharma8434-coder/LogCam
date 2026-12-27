@@ -19,6 +19,17 @@ Default smartphone camera apps apply aggressive contrast, sharpening, temporal n
 
 ---
 
+## Before Log, After Log & Color Grade Potential
+
+| Before Log (Stock Rec.709 Look) | After Log (LogCam Flat Capture) | Color Grade Potential |
+| :---: | :---: | :---: |
+| ![Before Log — Stock Rec.709 Look](docs/images/before_log.jpg) | ![After Log — LogCam Flat Capture](docs/images/after_log.jpg) | ![Color Grade Potential — Graded Output](docs/images/color_graded.jpg) |
+| **Baked contrast & sharpening** (`s = 0.0`): harsh edge crunch, oversaturated wall tones, crushed blacks inside the archway vault, and hard-clipped sky/cloud highlights. | **Flat log-style capture** (`LogCurve`, edge/NR off): lifts shadow detail in dark stone masonry and clothing while softly rolling off bright clouds and sunlit facades with neutral chroma. | **Flexible grading latitude**: preserves texture in deep shadows and bright sky while allowing filmic contrast, cool slate-teal shadows, and warm golden highlights without ringing or banding artifacts. |
+
+> *Visual illustration generated from a single linear scene using LogCam's `LogCurve` transfer function (`s = 0.0` vs. `s = 0.70`, unsharpened) and a post-grade cinema S-curve + split-tone look.*
+
+---
+
 ## How it works
 
 ### 1. Log-style tone curve (`LogCurve`)
