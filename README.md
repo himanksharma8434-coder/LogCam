@@ -77,7 +77,7 @@ app/src/main/java/com/example/logcam/
 ├── core/error/
 │   └── AppFailure.kt                        # Typed error codes & user-facing messages
 ├── domain/
-│   ├── model/                               # Pure models (CameraCapabilities, CameraSettings, ManualControls, ...)
+│   ├── model/                               # Pure models (CameraCapabilities, CameraSettings, DebugPerfMetrics, ...)
 │   └── repository/                          # CameraRepository & SettingsRepository interfaces
 ├── data/
 │   ├── camera/
@@ -85,6 +85,7 @@ app/src/main/java/com/example/logcam/
 │   │   ├── CameraCapabilitiesInspector.kt   # Runtime query of Camera2, StreamConfigurationMap & MediaCodecList
 │   │   ├── LogCurve.kt                      # Parametric sRGB ↔ log blend curve + 64-point TonemapCurve builder
 │   │   ├── MeteringGeometry.kt              # Tap-to-focus active-array coordinate transformation
+│   │   ├── SensorTimestampTracker.kt        # Rolling Camera2 SENSOR_TIMESTAMP interval & drop counter
 │   │   ├── WhiteBalanceHelper.kt            # Color correction gain/matrix math
 │   │   └── ZoomHelper.kt                    # Cubic ease-in-out interpolation, log slider mapping & crop math
 │   ├── local/
@@ -99,6 +100,7 @@ app/src/main/java/com/example/logcam/
 │   │   ├── components/
 │   │   │   ├── CameraPreviewSurface.kt      # Landscape TextureView matrix transform, tap-to-focus & pinch zoom
 │   │   │   ├── ControlDialPanel.kt          # Bottom dial drawer (FMT, EXP, FOC, ZOM, LOG)
+│   │   │   ├── DebugPerfPanel.kt            # Debug-only collapsible performance HUD overlay
 │   │   │   ├── PermissionErrorOverlay.kt    # Permission & runtime camera failure UI
 │   │   │   ├── RightControlRail.kt          # Camera switch, REC/STOP button, LOG ON/OFF curve toggle
 │   │   │   ├── TopReadoutBar.kt             # Top status chips & live recording timer / dropped-frame counter
@@ -108,7 +110,8 @@ app/src/main/java/com/example/logcam/
 │   └── viewmodel/
 │       ├── CameraUiState.kt                 # Immutable screen state
 │       ├── CameraViewModel.kt               # State coordination, control validation & persistence
-│       └── ManualStopUtils.kt               # ISO/shutter stop tables
+│       ├── ManualStopUtils.kt               # ISO/shutter stop tables
+│       └── UiFrameMetricsTracker.kt         # Rolling FrameMetrics UI duration & p95 tracker
 └── MainActivity.kt                          # Immersive landscape activity, permissions & lifecycle handling
 ```
 
@@ -125,7 +128,7 @@ app/src/main/java/com/example/logcam/
 ```bat
 gradlew.bat testDebugUnitTest
 ```
-Unit tests cover [`LogCurveTest`](app/src/test/java/com/example/logcam/data/camera/LogCurveTest.kt), [`ZoomHelperTest`](app/src/test/java/com/example/logcam/data/camera/ZoomHelperTest.kt), [`RecordingMathTest`](app/src/test/java/com/example/logcam/data/recording/RecordingMathTest.kt), [`MeteringGeometryTest`](app/src/test/java/com/example/logcam/data/camera/MeteringGeometryTest.kt), [`WhiteBalanceHelperTest`](app/src/test/java/com/example/logcam/data/camera/WhiteBalanceHelperTest.kt), [`PreviewTransformCalculatorTest`](app/src/test/java/com/example/logcam/presentation/ui/components/PreviewTransformCalculatorTest.kt), [`ManualStopUtilsTest`](app/src/test/java/com/example/logcam/presentation/viewmodel/ManualStopUtilsTest.kt), and [`CameraViewModelTest`](app/src/test/java/com/example/logcam/presentation/viewmodel/CameraViewModelTest.kt).
+Unit tests cover [`LogCurveTest`](app/src/test/java/com/example/logcam/data/camera/LogCurveTest.kt), [`SensorTimestampTrackerTest`](app/src/test/java/com/example/logcam/data/camera/SensorTimestampTrackerTest.kt), [`ZoomHelperTest`](app/src/test/java/com/example/logcam/data/camera/ZoomHelperTest.kt), [`RecordingMathTest`](app/src/test/java/com/example/logcam/data/recording/RecordingMathTest.kt), [`MeteringGeometryTest`](app/src/test/java/com/example/logcam/data/camera/MeteringGeometryTest.kt), [`WhiteBalanceHelperTest`](app/src/test/java/com/example/logcam/data/camera/WhiteBalanceHelperTest.kt), [`PreviewTransformCalculatorTest`](app/src/test/java/com/example/logcam/presentation/ui/components/PreviewTransformCalculatorTest.kt), [`ManualStopUtilsTest`](app/src/test/java/com/example/logcam/presentation/viewmodel/ManualStopUtilsTest.kt), [`UiFrameMetricsTrackerTest`](app/src/test/java/com/example/logcam/presentation/viewmodel/UiFrameMetricsTrackerTest.kt), and [`CameraViewModelTest`](app/src/test/java/com/example/logcam/presentation/viewmodel/CameraViewModelTest.kt).
 
 ### Build & install release APK (`logcam.apk`)
 Output APK path: `app\build\outputs\apk\release\logcam.apk`
