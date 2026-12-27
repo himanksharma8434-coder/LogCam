@@ -139,3 +139,12 @@ call gradlew.bat assembleRelease --offline -x lintVitalAnalyzeRelease -x lintVit
 ```
 
 > **Signing note:** `app/build.gradle.kts` currently configures `release` with Android's local `debug` signing key for convenient sideloading on your own device without uninstalling prior debug builds. Replace `signingConfig` with your own `.jks` release keystore before publishing or distributing publicly.
+
+### Performance profiling & benchmarking (Debug vs. Profileable Release)
+- **Debug builds (`logcam-debug.apk`)** render a collapsible top-right **`DBG PERF`** overlay (`DebugPerfPanel`) showing rolling `SENSOR_TIMESTAMP` preview FPS, frame drops (`> 1.5x` expected interval), `MediaMuxer` write latency & queue depth, `PowerManager` thermal status, and `FrameMetrics` UI frame p95 / slow %, alongside 2s `LogCamPerf` and `LogCamUiPerf` logcat output.
+- **Release builds (`logcam.apk`)** strip `DebugPerfPanel` via `BuildConfig.DEBUG` while exposing `<profileable android:shell="true" />` for `adb shell dumpsys gfxinfo com.example.logcam framestats`.
+- Use [`scripts/phase0_benchmark.ps1`](scripts/phase0_benchmark.ps1) to capture 2-minute baseline runs across Preview, `1080p30`, and `4K30` with Log ON/OFF:
+```powershell
+.\scripts\phase0_benchmark.ps1 -Variant debug -Scenario preview_log_on -DurationSeconds 120
+.\scripts\phase0_benchmark.ps1 -Variant release -Scenario preview_log_on -DurationSeconds 120
+```
