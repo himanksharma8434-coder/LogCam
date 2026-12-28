@@ -344,20 +344,48 @@ object CameraCapabilitiesInspector {
 
     private fun selectPreviewSizesByRatio(streamMap: StreamConfigurationMap): Map<RecordingAspectRatio, Size> {
         val sizes = streamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        return selectPreviewSizesByRatio(sizes)
+    }
+
+    internal fun selectPreviewSizesByRatio(sizes: List<Size>): Map<RecordingAspectRatio, Size> {
         if (sizes.isEmpty()) return emptyMap()
         val map = linkedMapOf<RecordingAspectRatio, Size>()
         for (ratio in RecordingAspectRatio.entries) {
-            val matching = sizes.filter { ratio.matches(it.width, it.height) }
-            if (matching.isEmpty()) continue
-            val selected = matching
-                .filter { it.width <= 2400 && it.height <= 1920 }
-                .maxByOrNull { it.width * it.height }
-                ?: matching.minByOrNull { it.width * it.height }
+            val selected = selectBestPreviewSize(sizes, ratio)
             if (selected != null) {
                 map[ratio] = selected
             }
         }
         return map
+    }
+
+    internal fun selectBestPreviewSize(sizes: List<Size>, ratio: RecordingAspectRatio): Size? {
+        val chosen = selectBestPreviewDims(sizes.map { it.width to it.height }, ratio) ?: return null
+        return sizes.firstOrNull { it.width == chosen.first && it.height == chosen.second }
+    }
+
+    /**
+     * Picks the largest preview size matching [ratio] capped at <= 1080p vertical resolution
+     * (never 4K preview) to protect GPU/SurfaceFlinger bandwidth.
+     */
+    internal fun selectBestPreviewDims(
+        dims: List<Pair<Int, Int>>,
+        ratio: RecordingAspectRatio,
+    ): Pair<Int, Int>? {
+        val matching = dims.filter { (w, h) -> ratio.matches(w, h) }
+        if (matching.isEmpty()) return null
+        val maxPreviewPixels = 2400L * 1080L
+        return matching
+            .filter { (w, h) ->
+                h <= 1080 &&
+                    w <= 2400 &&
+                    w.toLong() * h.toLong() <= maxPreviewPixels
+            }
+            .maxByOrNull { (w, h) -> w * h }
+            ?: matching
+                .filter { (w, h) -> w <= 1920 && h <= 1080 }
+                .maxByOrNull { (w, h) -> w * h }
+            ?: matching.minByOrNull { (w, h) -> w * h }
     }
 
     private fun querySupportedVideoProfiles(
@@ -472,6 +500,8 @@ object CameraCapabilitiesInspector {
                 !info.name.startsWith("OMX.google.", ignoreCase = true) &&
                     !info.name.startsWith("c2.android.", ignoreCase = true)
             }
+            // Hardware video encoders only: software encoders cannot sustain 4K/high-bitrate capture.
+            if (!isHardware) continue
             for (codec in VideoCodec.entries) {
                 if (!info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }) {
                     continue
