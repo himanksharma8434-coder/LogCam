@@ -11,6 +11,7 @@ import com.example.logcam.domain.model.CaptureTelemetry
 import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoProfileKey
 import com.example.logcam.domain.repository.CameraRepository
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,7 @@ class CameraRepositoryImpl(
     override val effectiveLogEnabled: StateFlow<Boolean> = engine.effectiveLogEnabled
     override val isTapFocusLocked: StateFlow<Boolean> = engine.isTapFocusLocked
     override val perfMetrics: StateFlow<DebugPerfMetrics> = engine.perfMetrics
+    override val thermalState: StateFlow<ThermalState> = engine.thermalState
 
     override fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings) {
         engine.attachSurfaceAndOpen(surfaceTexture, settings)

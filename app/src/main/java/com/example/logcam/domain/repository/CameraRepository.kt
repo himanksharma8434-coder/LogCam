@@ -10,6 +10,7 @@ import com.example.logcam.domain.model.CaptureTelemetry
 import com.example.logcam.domain.model.DebugPerfMetrics
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoProfileKey
 import kotlinx.coroutines.flow.StateFlow
 
@@ -26,6 +27,7 @@ interface CameraRepository {
     val effectiveLogEnabled: StateFlow<Boolean>
     val isTapFocusLocked: StateFlow<Boolean>
     val perfMetrics: StateFlow<DebugPerfMetrics>
+    val thermalState: StateFlow<ThermalState>
 
     fun attachSurfaceAndOpen(surfaceTexture: SurfaceTexture, settings: CameraSettings)
     fun detachSurface()

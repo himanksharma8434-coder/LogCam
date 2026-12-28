@@ -7,6 +7,7 @@ import com.example.logcam.domain.model.CameraSettings
 import com.example.logcam.domain.model.CaptureTelemetry
 import com.example.logcam.domain.model.RecordingAspectRatio
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoProfileCapability
 
 enum class ActiveControlDial {
@@ -44,6 +45,7 @@ data class CameraUiState(
     val displayRotationDegrees: Int = 90,
     val tapFocusNormalized: Pair<Float, Float>? = null,
     val isTapFocusLocked: Boolean = false,
+    val thermalState: ThermalState = ThermalState.NORMAL,
     val savedBannerText: String? = null,
     val failure: AppFailure? = null,
 ) {

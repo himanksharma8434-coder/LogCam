@@ -19,10 +19,12 @@ import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
@@ -32,6 +34,7 @@ import com.example.logcam.core.error.AppFailure
 import com.example.logcam.core.error.FailureFallbackAction
 import com.example.logcam.data.recording.InsufficientStorageException
 import com.example.logcam.data.recording.RecordingMath
+import com.example.logcam.data.recording.StorageSpeedMonitor
 import com.example.logcam.data.recording.StrictCodecConfigException
 import com.example.logcam.data.recording.VideoRecordingPipeline
 import com.example.logcam.domain.model.CameraCapabilities
@@ -45,6 +48,7 @@ import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingPhase
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoProfileKey
 import com.example.logcam.domain.model.WhiteBalanceMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,7 +66,10 @@ class Camera2Engine(
     private val isDebuggableBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val cameraThread = HandlerThread("LogCamCameraThread").apply { start() }
+    private val cameraThread = HandlerThread(
+        "LogCamCameraThread",
+        Process.THREAD_PRIORITY_URGENT_DISPLAY,
+    ).apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { command -> cameraHandler.post(command) }
     private val sensorTimestampTracker = SensorTimestampTracker()
@@ -103,6 +110,11 @@ class Camera2Engine(
     private val _perfMetrics = MutableStateFlow(DebugPerfMetrics())
     val perfMetrics: StateFlow<DebugPerfMetrics> = _perfMetrics.asStateFlow()
 
+    private val _thermalState = MutableStateFlow(readCurrentThermalState())
+    val thermalState: StateFlow<ThermalState> = _thermalState.asStateFlow()
+
+    private val thermalListener: Any? = registerThermalListenerIfSupported()
+
     // Camera-thread owned state.
     private var discoveredCameras: List<InternalCameraInfo> = emptyList()
     private var activePrimaryInfo: InternalCameraInfo? = null
@@ -139,6 +151,20 @@ class Camera2Engine(
     private var recordingStartElapsedMs: Long = 0L
     private var droppedFrameCount: Int = 0
     private var activeRecordFps: Int = 30
+    private var lastEmittedRecSecond: Long = -1L
+    private var lastEmittedDroppedFrames: Int = -1
+
+    private var cachedPreviewBuilder: CaptureRequest.Builder? = null
+    private var cachedPreviewDevice: CameraDevice? = null
+    private var cachedPreviewSurface: Surface? = null
+    private var cachedRecordBuilder: CaptureRequest.Builder? = null
+    private var cachedRecordDevice: CameraDevice? = null
+    private var cachedRecordPreviewSurface: Surface? = null
+    private var cachedRecordEncoderSurface: Surface? = null
+
+    private var cachedCurveStrength: Float = -1f
+    private var cachedCurvePoints: Int = -1
+    private var cachedTonemapCurve: TonemapCurve? = null
 
     private var lastReportedIso: Int? = null
     private var lastReportedExposureNs: Long? = null
@@ -152,11 +178,16 @@ class Camera2Engine(
         override fun run() {
             if (disposed || _recordingStatus.value.phase != RecordingPhase.RECORDING) return
             val elapsed = (SystemClock.elapsedRealtime() - recordingStartElapsedMs).coerceAtLeast(0L)
-            _recordingStatus.value = _recordingStatus.value.copy(
-                elapsedMs = elapsed,
-                droppedFrames = droppedFrameCount,
-            )
-            cameraHandler.postDelayed(this, 250L)
+            val sec = elapsed / 1000L
+            if (sec != lastEmittedRecSecond || droppedFrameCount != lastEmittedDroppedFrames) {
+                lastEmittedRecSecond = sec
+                lastEmittedDroppedFrames = droppedFrameCount
+                _recordingStatus.value = _recordingStatus.value.copy(
+                    elapsedMs = elapsed,
+                    droppedFrames = droppedFrameCount,
+                )
+            }
+            cameraHandler.postDelayed(this, 500L)
         }
     }
 
@@ -202,7 +233,7 @@ class Camera2Engine(
                 }
             }
 
-            if (now - lastTelemetryEmitElapsedMs >= 160L) {
+            if (now - lastTelemetryEmitElapsedMs >= 200L) {
                 lastTelemetryEmitElapsedMs = now
                 val kelvinEstimate = when {
                     manualConfig.awbMode == WhiteBalanceMode.MANUAL -> manualConfig.wbKelvin
@@ -213,7 +244,7 @@ class Camera2Engine(
                     )
                     else -> null
                 }
-                _telemetry.value = CaptureTelemetry(
+                val nextTelemetry = CaptureTelemetry(
                     iso = iso,
                     exposureTimeNs = exposureNs,
                     focusDistance = focusDist,
@@ -222,6 +253,9 @@ class Camera2Engine(
                     afState = mapAfState(result.get(CaptureResult.CONTROL_AF_STATE)),
                     kelvinEstimate = kelvinEstimate,
                 )
+                if (nextTelemetry != _telemetry.value) {
+                    _telemetry.value = nextTelemetry
+                }
             }
         }
 
@@ -323,7 +357,10 @@ class Camera2Engine(
             _effectiveLogEnabled.value = enabled && (info?.publicCapabilities?.supportsToneCurve != false)
             _failure.value = null
             try {
-                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                applyPreviewRequestLocked(
+                    includeEncoder = encoderSurface != null,
+                    dirtyMask = DIRTY_TONEMAP,
+                )
             } catch (e: Exception) {
                 _failure.value = AppFailure(
                     "APPLY_SETTINGS_FAILED",
@@ -397,12 +434,38 @@ class Camera2Engine(
                 tapFocusLocked = false
                 _isTapFocusLocked.value = false
             }
+            val prev = manualConfig
             val normalized = normalizeConfigForCamera(controls, caps, seedFromMetered = true)
             manualConfig = normalized
             _appliedManualControls.value = normalized
             _failure.value = null
+
+            var dirtyMask = 0
+            if (prev.aeMode != normalized.aeMode ||
+                prev.evCompensationIndex != normalized.evCompensationIndex ||
+                prev.iso != normalized.iso ||
+                prev.exposureTimeNs != normalized.exposureTimeNs
+            ) {
+                dirtyMask = dirtyMask or DIRTY_EXPOSURE
+            }
+            if (prev.awbMode != normalized.awbMode ||
+                prev.wbKelvin != normalized.wbKelvin ||
+                prev.wbTint != normalized.wbTint
+            ) {
+                dirtyMask = dirtyMask or DIRTY_WB
+            }
+            if (prev.afMode != normalized.afMode ||
+                prev.focusDistance != normalized.focusDistance
+            ) {
+                dirtyMask = dirtyMask or DIRTY_FOCUS
+            }
+            if (dirtyMask == 0) return@post
+
             try {
-                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                applyPreviewRequestLocked(
+                    includeEncoder = encoderSurface != null,
+                    dirtyMask = dirtyMask,
+                )
             } catch (e: Exception) {
                 _failure.value = AppFailure(
                     "APPLY_MANUAL_FAILED",
@@ -465,7 +528,10 @@ class Camera2Engine(
 
                 // Set repeating request first with CONTROL_AF_MODE_AUTO + AF region so the trigger
                 // scans directly on the tapped box and locks cleanly instead of drifting back to CAF.
-                applyPreviewRequestLocked(includeEncoder = includeEncoder)
+                applyPreviewRequestLocked(
+                    includeEncoder = includeEncoder,
+                    dirtyMask = DIRTY_FOCUS,
+                )
 
                 val triggerBuilder = buildCaptureRequestBuilder(
                     device = device,
@@ -503,7 +569,10 @@ class Camera2Engine(
             val info = activeCameraInfo ?: return@post
             try {
                 val includeEncoder = encoderSurface != null
-                applyPreviewRequestLocked(includeEncoder = includeEncoder)
+                applyPreviewRequestLocked(
+                    includeEncoder = includeEncoder,
+                    dirtyMask = DIRTY_FOCUS,
+                )
                 val cancelBuilder = buildCaptureRequestBuilder(
                     device = device,
                     info = info,
@@ -583,6 +652,11 @@ class Camera2Engine(
                             _failure.value = AppFailure(code, msg)
                         },
                     )
+                } else {
+                    try {
+                        applyPreviewRequestLocked(includeEncoder = false, dirtyMask = DIRTY_EXPOSURE)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -611,7 +685,7 @@ class Camera2Engine(
 
             val caps = info.publicCapabilities
             val allowFallbackNow = allowCompatibilityFallback || allowCompatibilityRetry
-            val profile = caps.profileFor(preferredVideoProfile)
+            var profile = caps.profileFor(preferredVideoProfile)
                 ?: if (allowFallbackNow) {
                     caps.recommendedFallbackProfile(preferredVideoProfile)
                 } else {
@@ -630,6 +704,32 @@ class Camera2Engine(
                     "Camera ${caps.cameraId} or available video encoders do not support any recording profile.",
                 )
                 return@post
+            }
+
+            val sustainedWriteBps = StorageSpeedMonitor.measureSustainedWriteBpsCached(context)
+            val requiredWriteBps = (profile.targetBitrateBps * 1.25).toLong()
+            if (sustainedWriteBps in 1L until requiredWriteBps) {
+                val lowerProfile = caps.supportedVideoProfiles
+                    .filter { it.targetBitrateBps < profile.targetBitrateBps }
+                    .maxByOrNull { it.targetBitrateBps }
+                val measuredMbps = (sustainedWriteBps / 1_000_000.0).toInt().coerceAtLeast(1)
+                val requiredMbps = (requiredWriteBps / 1_000_000.0).toInt().coerceAtLeast(1)
+                if (allowFallbackNow && lowerProfile != null) {
+                    Log.w(
+                        TAG,
+                        "Storage write ${measuredMbps}Mbps < ${requiredMbps}Mbps needed for ${profile.label}; " +
+                            "stepping down to ${lowerProfile.label}",
+                    )
+                    profile = lowerProfile
+                } else {
+                    _failure.value = AppFailure(
+                        code = "STORAGE_TOO_SLOW",
+                        message = "Storage speed (~${measuredMbps} Mbps) cannot safely sustain ${profile.label} (${requiredMbps} Mbps needed).",
+                        fallbackAction = if (lowerProfile != null) FailureFallbackAction.SWITCH_VIDEO_PROFILE else null,
+                        fallbackActionLabel = lowerProfile?.let { "Switch to ${it.label}" },
+                    )
+                    return@post
+                }
             }
             val audioCap = caps.audioCapability ?: run {
                 val fallbackAudio = caps.fallbackAudioCapability
@@ -744,7 +844,9 @@ class Camera2Engine(
                     try {
                         sensorTimestampTracker.reset()
                         pipeline.startEncoding()
-                        applyPreviewRequestLocked(includeEncoder = true)
+                        lastEmittedRecSecond = 0L
+                        lastEmittedDroppedFrames = 0
+                        applyPreviewRequestLocked(includeEncoder = true, dirtyMask = DIRTY_ALL)
                         recordingStartElapsedMs = SystemClock.elapsedRealtime()
                         _recordingStatus.value = RecordingStatus(
                             phase = RecordingPhase.RECORDING,
@@ -752,7 +854,7 @@ class Camera2Engine(
                             droppedFrames = 0,
                         )
                         cameraHandler.removeCallbacks(recordingTicker)
-                        cameraHandler.postDelayed(recordingTicker, 250L)
+                        cameraHandler.postDelayed(recordingTicker, 500L)
                     } catch (e: Exception) {
                         stopRecordingLocked(
                             reopenPreview = active && cameraDevice != null,
@@ -843,6 +945,7 @@ class Camera2Engine(
         cameraHandler.post {
             if (disposed) return@post
             disposed = true
+            unregisterThermalListenerIfSupported()
             stopRecordingLocked(reopenPreview = false, failureOverride = null)
             active = false
             openGeneration++
@@ -1150,6 +1253,7 @@ class Camera2Engine(
         } catch (_: Exception) {
         }
         captureSession = null
+        invalidateRequestBuildersLocked()
 
         val caps = info.publicCapabilities
         val stateCallback = object : CameraCaptureSession.StateCallback() {
@@ -1196,7 +1300,28 @@ class Camera2Engine(
         }
     }
 
+    private fun invalidateRequestBuildersLocked() {
+        cachedPreviewBuilder = null
+        cachedPreviewDevice = null
+        cachedPreviewSurface = null
+        cachedRecordBuilder = null
+        cachedRecordDevice = null
+        cachedRecordPreviewSurface = null
+        cachedRecordEncoderSurface = null
+    }
+
     private fun buildCaptureRequestBuilder(
+        device: CameraDevice,
+        info: InternalCameraInfo,
+        targetPreview: Surface,
+        includeEncoder: Boolean,
+    ): CaptureRequest.Builder {
+        val builder = createBaseCaptureRequestBuilder(device, info, targetPreview, includeEncoder)
+        applySettingsToBuilder(builder, info, isRecordRequest = includeEncoder && encoderSurface != null, dirtyMask = DIRTY_ALL)
+        return builder
+    }
+
+    private fun createBaseCaptureRequestBuilder(
         device: CameraDevice,
         info: InternalCameraInfo,
         targetPreview: Surface,
@@ -1216,6 +1341,7 @@ class Camera2Engine(
                 addTarget(targetEncoder)
             }
             set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
 
             if (caps.supportsEdgeOff) {
                 set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
@@ -1229,23 +1355,80 @@ class Camera2Engine(
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
                 )
             }
-
-            applyExposureSettings(this, info, isRecordRequest = targetEncoder != null)
-            applyWhiteBalanceSettings(this, info)
-            applyFocusSettings(this, info)
-            applyToneCurveSettings(this, info)
-            applyZoomSettings(this, info)
         }
     }
 
-    private fun applyPreviewRequestLocked(includeEncoder: Boolean) {
+    private fun applySettingsToBuilder(
+        builder: CaptureRequest.Builder,
+        info: InternalCameraInfo,
+        isRecordRequest: Boolean,
+        dirtyMask: Int,
+    ) {
+        if ((dirtyMask and DIRTY_EXPOSURE) != 0) {
+            applyExposureSettings(builder, info, isRecordRequest = isRecordRequest)
+        }
+        if ((dirtyMask and DIRTY_WB) != 0) {
+            applyWhiteBalanceSettings(builder, info)
+        }
+        if ((dirtyMask and DIRTY_FOCUS) != 0) {
+            applyFocusSettings(builder, info)
+        }
+        if ((dirtyMask and DIRTY_TONEMAP) != 0) {
+            applyToneCurveSettings(builder, info)
+        }
+        if ((dirtyMask and DIRTY_ZOOM) != 0) {
+            applyZoomSettings(builder, info)
+        }
+    }
+
+    private fun applyPreviewRequestLocked(
+        includeEncoder: Boolean,
+        dirtyMask: Int = DIRTY_ALL,
+    ) {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val targetPreview = previewSurface ?: return
         val info = activeCameraInfo ?: return
+        val activeEncoder = if (includeEncoder) encoderSurface else null
+        val useRecordBuilder = activeEncoder != null
 
-        val builder = buildCaptureRequestBuilder(device, info, targetPreview, includeEncoder)
-        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        val builder: CaptureRequest.Builder
+        val effectiveMask: Int
+        if (useRecordBuilder) {
+            val cached = cachedRecordBuilder
+            if (cached != null &&
+                cachedRecordDevice === device &&
+                cachedRecordPreviewSurface === targetPreview &&
+                cachedRecordEncoderSurface === activeEncoder
+            ) {
+                builder = cached
+                effectiveMask = dirtyMask
+            } else {
+                builder = createBaseCaptureRequestBuilder(device, info, targetPreview, includeEncoder = true)
+                cachedRecordBuilder = builder
+                cachedRecordDevice = device
+                cachedRecordPreviewSurface = targetPreview
+                cachedRecordEncoderSurface = activeEncoder
+                effectiveMask = DIRTY_ALL
+            }
+        } else {
+            val cached = cachedPreviewBuilder
+            if (cached != null &&
+                cachedPreviewDevice === device &&
+                cachedPreviewSurface === targetPreview
+            ) {
+                builder = cached
+                effectiveMask = dirtyMask
+            } else {
+                builder = createBaseCaptureRequestBuilder(device, info, targetPreview, includeEncoder = false)
+                cachedPreviewBuilder = builder
+                cachedPreviewDevice = device
+                cachedPreviewSurface = targetPreview
+                effectiveMask = DIRTY_ALL
+            }
+        }
+
+        applySettingsToBuilder(builder, info, isRecordRequest = useRecordBuilder, dirtyMask = effectiveMask)
         session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
     }
 
@@ -1255,25 +1438,32 @@ class Camera2Engine(
         isRecordRequest: Boolean,
     ) {
         val caps = info.publicCapabilities
-        val fps = if (isRecordRequest) activeRecordFps else 30
+        val fps = if (isRecordRequest) {
+            activeRecordFps
+        } else {
+            val profileFps = caps.profileFor(preferredVideoProfile)?.fps ?: 30
+            if (_thermalState.value.shouldReducePreviewLoad) minOf(profileFps, 30) else profileFps
+        }
 
         if (manualConfig.aeMode == ExposureMode.MANUAL && caps.supportsManualExposure) {
             val isoRange = caps.isoRange!!
             val expRange = caps.exposureTimeRangeNs!!
             val targetIso = (manualConfig.iso ?: lastReportedIso ?: ManualControls.DEFAULT_ISO)
                 .coerceIn(isoRange.first, isoRange.last)
-            val targetExp = manualConfig.exposureTimeNs.coerceIn(expRange.first, expRange.last)
-            val baseFrameNs = 1_000_000_000L / fps.toLong()
-            val maxFrameNs = caps.maxFrameDurationNs ?: Long.MAX_VALUE
-            val frameDurationNs = maxOf(baseFrameNs, targetExp).coerceAtMost(maxFrameNs)
+            val clampedTiming = CameraTimingHelper.clampExposureForTargetFps(
+                requestedExposureNs = manualConfig.exposureTimeNs,
+                fps = fps,
+                sensorExposureRangeNs = expRange,
+                maxFrameDurationNs = caps.maxFrameDurationNs,
+            )
 
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             if (caps.aeLockAvailable) {
                 builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
             }
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
-            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
-            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedTiming.exposureTimeNs)
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, clampedTiming.frameDurationNs)
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             if (caps.aeLockAvailable) {
@@ -1283,11 +1473,7 @@ class Camera2Engine(
                 val clampedEv = manualConfig.evCompensationIndex.coerceIn(range.first, range.last)
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
             }
-            val fpsRange = if (isRecordRequest) {
-                info.recordFpsRangeFor(fps) ?: info.previewFpsRange
-            } else {
-                info.previewFpsRange
-            }
+            val fpsRange = info.recordFpsRangeFor(fps) ?: info.previewFpsRange
             fpsRange?.let {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
@@ -1376,10 +1562,20 @@ class Camera2Engine(
         val caps = info.publicCapabilities
         if (logEnabled && caps.supportsToneCurve) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-            builder.set(
-                CaptureRequest.TONEMAP_CURVE,
-                LogCurve.toTonemapCurve(logStrength, caps.maxCurvePoints),
-            )
+            val cached = cachedTonemapCurve
+            val curve = if (cached != null &&
+                cachedCurveStrength == logStrength &&
+                cachedCurvePoints == caps.maxCurvePoints
+            ) {
+                cached
+            } else {
+                LogCurve.toTonemapCurve(logStrength, caps.maxCurvePoints).also {
+                    cachedCurveStrength = logStrength
+                    cachedCurvePoints = caps.maxCurvePoints
+                    cachedTonemapCurve = it
+                }
+            }
+            builder.set(CaptureRequest.TONEMAP_CURVE, curve)
         } else {
             val standardMode = when {
                 info.availableToneMapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY) ->
@@ -1509,6 +1705,7 @@ class Camera2Engine(
 
     private fun closeCameraResourcesLocked() {
         cancelZoomAnimationLocked()
+        invalidateRequestBuildersLocked()
         activeAfRegion = null
         tapFocusLocked = false
         _isTapFocusLocked.value = false
@@ -1521,6 +1718,7 @@ class Camera2Engine(
         } catch (_: Exception) {
         }
         captureSession = null
+        invalidateRequestBuildersLocked()
 
         try {
             cameraDevice?.close()
@@ -1593,6 +1791,68 @@ class Camera2Engine(
         }
     }
 
+    private fun readCurrentThermalState(): ThermalState {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ThermalState.NORMAL
+        val status = powerManager?.currentThermalStatus ?: 0
+        return ThermalState.fromPowerManagerStatus(status)
+    }
+
+    private fun registerThermalListenerIfSupported(): Any? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val pm = powerManager ?: return null
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            onThermalStatusUpdatedLocked(ThermalState.fromPowerManagerStatus(status))
+        }
+        return try {
+            pm.addThermalStatusListener(cameraExecutor, listener)
+            listener
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun unregisterThermalListenerIfSupported() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
+        try {
+            powerManager?.removeThermalStatusListener(listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun onThermalStatusUpdatedLocked(next: ThermalState) {
+        val prev = _thermalState.value
+        _thermalState.value = next
+        if (disposed) return
+
+        if (next.shouldEmergencyFinalizeRecording &&
+            recordingPipeline != null &&
+            _recordingStatus.value.phase == RecordingPhase.RECORDING
+        ) {
+            Log.w(TAG, "Critical thermal state ($next): finalizing active recording safely")
+            stopRecordingLocked(
+                reopenPreview = active && cameraDevice != null && previewSurface != null,
+                failureOverride = AppFailure(
+                    code = "THERMAL_CRITICAL",
+                    message = "Device reached critical temperature; recording stopped cleanly to protect your clip.",
+                ),
+            )
+            return
+        }
+
+        if (!prev.shouldReducePreviewLoad &&
+            next.shouldReducePreviewLoad &&
+            recordingPipeline == null &&
+            active &&
+            captureSession != null
+        ) {
+            try {
+                applyPreviewRequestLocked(includeEncoder = false, dirtyMask = DIRTY_EXPOSURE)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun mapAfState(state: Int?): String = when (state) {
         CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
         CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "FOCUSED"
@@ -1650,7 +1910,10 @@ class Camera2Engine(
                         currentZoomRatio = nextZoom
                         _appliedZoomRatio.value = nextZoom
                         try {
-                            applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                            applyPreviewRequestLocked(
+                                includeEncoder = encoderSurface != null,
+                                dirtyMask = DIRTY_ZOOM,
+                            )
                         } catch (e: Exception) {
                             zoomChaseRunnable = null
                             _failure.value = AppFailure(
@@ -1677,7 +1940,10 @@ class Camera2Engine(
             currentZoomRatio = target
             _appliedZoomRatio.value = target
             try {
-                applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                applyPreviewRequestLocked(
+                    includeEncoder = encoderSurface != null,
+                    dirtyMask = DIRTY_ZOOM,
+                )
             } catch (e: Exception) {
                 _failure.value = AppFailure(
                     "APPLY_ZOOM_FAILED",
@@ -1710,7 +1976,10 @@ class Camera2Engine(
                 currentZoomRatio = nextZoom
                 _appliedZoomRatio.value = nextZoom
                 try {
-                    applyPreviewRequestLocked(includeEncoder = encoderSurface != null)
+                    applyPreviewRequestLocked(
+                        includeEncoder = encoderSurface != null,
+                        dirtyMask = DIRTY_ZOOM,
+                    )
                 } catch (_: Exception) {
                     zoomAnimRunnable = null
                     return
@@ -1738,5 +2007,12 @@ class Camera2Engine(
 
     private companion object {
         const val TAG = "LogCamEngine"
+        const val DIRTY_EXPOSURE = 1
+        const val DIRTY_WB = 1 shl 1
+        const val DIRTY_FOCUS = 1 shl 2
+        const val DIRTY_TONEMAP = 1 shl 3
+        const val DIRTY_ZOOM = 1 shl 4
+        const val DIRTY_ALL =
+            DIRTY_EXPOSURE or DIRTY_WB or DIRTY_FOCUS or DIRTY_TONEMAP or DIRTY_ZOOM
     }
 }
