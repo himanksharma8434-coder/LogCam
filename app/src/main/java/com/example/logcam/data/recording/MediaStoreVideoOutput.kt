@@ -8,8 +8,10 @@ import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -135,3 +137,62 @@ class MediaStoreVideoOutput private constructor(
 }
 
 class InsufficientStorageException(message: String) : IllegalStateException(message)
+
+object StorageSpeedMonitor {
+    @Volatile
+    private var cachedWriteBps: Long = -1L
+
+    @Volatile
+    private var cachedTimestampMs: Long = 0L
+
+    private val lock = Any()
+
+    /**
+     * Measures sustained sequential write throughput once per 5 minutes (off the main thread)
+     * so we can detect dangerously slow storage before dropping 4K frames.
+     */
+    fun measureSustainedWriteBpsCached(context: Context): Long {
+        val nowMs = SystemClock.elapsedRealtime()
+        val cached = cachedWriteBps
+        if (cached > 0L && (nowMs - cachedTimestampMs) < 300_000L) {
+            return cached
+        }
+        synchronized(lock) {
+            val recheckNow = SystemClock.elapsedRealtime()
+            if (cachedWriteBps > 0L && (recheckNow - cachedTimestampMs) < 300_000L) {
+                return cachedWriteBps
+            }
+            val measured = measureWriteBpsUncached(context)
+            if (measured > 0L) {
+                cachedWriteBps = measured
+                cachedTimestampMs = SystemClock.elapsedRealtime()
+            }
+            return measured
+        }
+    }
+
+    private fun measureWriteBpsUncached(context: Context): Long {
+        val probeFile = File(context.cacheDir, ".logcam_write_probe.tmp")
+        return try {
+            val chunk = ByteArray(256 * 1024) { 0x5A }
+            val totalBytes = 2L * 1024L * 1024L
+            val startNs = SystemClock.elapsedRealtimeNanos()
+            FileOutputStream(probeFile).use { fos ->
+                repeat(8) {
+                    fos.write(chunk)
+                }
+                fos.flush()
+                fos.fd.sync()
+            }
+            val elapsedNs = (SystemClock.elapsedRealtimeNanos() - startNs).coerceAtLeast(1_000_000L)
+            ((totalBytes * 8_000_000_000.0) / elapsedNs.toDouble()).toLong()
+        } catch (_: Exception) {
+            Long.MAX_VALUE
+        } finally {
+            try {
+                if (probeFile.exists()) probeFile.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
