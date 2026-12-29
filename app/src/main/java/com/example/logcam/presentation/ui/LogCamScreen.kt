@@ -93,7 +93,7 @@ fun LogCamScreen(
                     tapToFocusEnabled = tapFocusEnabled,
                     tapFocusNormalized = uiState.tapFocusNormalized,
                     isTapFocusLocked = uiState.isTapFocusLocked,
-                    afState = uiState.telemetry.afState,
+                    afState = if (uiState.tapFocusNormalized != null) uiState.telemetry.afState else "",
                     onTapToFocus = viewModel::onTapToFocus,
                     pinchToZoomEnabled = uiState.supportsManualZoom,
                     onPinchZoom = viewModel::onPinchZoomBy,
@@ -234,6 +234,7 @@ fun LogCamScreen(
                         onOpenZoomWheel = viewModel::openZoomWheel,
                         onCloseZoomWheel = viewModel::closeZoomWheel,
                         onScrubZoomBy = viewModel::scrubZoomWheelBy,
+                        onScrubZoomFinished = viewModel::commitManualZoom,
                     )
                 }
 
@@ -287,23 +288,60 @@ fun LogCamScreen(
                         onAspectRatioSelect = viewModel::selectAspectRatio,
                         onVideoProfileSelect = viewModel::selectVideoProfile,
                         onLogStrengthChange = viewModel::setLogStrength,
+                        onLogStrengthFinished = viewModel::commitLogStrength,
                         onResetLogStrength = viewModel::resetLogStrength,
                         onExposureModeChange = viewModel::setExposureMode,
                         onIsoChange = viewModel::setManualIso,
                         onShutterNsChange = viewModel::setManualShutterNs,
                         onFocusModeChange = viewModel::setFocusMode,
                         onFocusDistanceChange = viewModel::setManualFocusDistance,
+                        onManualControlsFinished = viewModel::commitManualControls,
                         onUnlockTapFocus = viewModel::clearTapFocusLock,
                         onZoomPresetSelect = viewModel::setZoomPreset,
                         onManualZoomChange = viewModel::setManualZoomRatio,
+                        onManualZoomFinished = viewModel::commitManualZoom,
                         onToggleCompatibilityFallback = viewModel::setAllowCompatibilityFallback,
                     )
                 }
 
+                if (!uiState.isHudHidden && uiState.thermalState.shouldWarnUser) {
+                    val activeProfile = uiState.activeVideoProfile
+                    val canStepDown = !uiState.isRecording &&
+                        !uiState.isRecordTransitionBusy &&
+                        activeProfile != null &&
+                        (activeProfile.width > 1920 || activeProfile.fps > 30)
+                    val warnLabel = if (canStepDown) {
+                        "HOT (${uiState.thermalState.label}) · TAP FOR 1080p30"
+                    } else {
+                        "THERMAL ${uiState.thermalState.label}"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(bottom = 6.dp)
+                            .blockPreviewPassThrough(),
+                    ) {
+                        LiquidGlassButton(
+                            text = warnLabel,
+                            backdrop = backdrop,
+                            onClick = { if (canStepDown) viewModel.switchToCoolerProfile() },
+                            modifier = Modifier.size(
+                                width = liquidPillWidth(warnLabel, minWidth = 110.dp),
+                                height = 27.dp,
+                            ),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.25.sp,
+                            accentTint = LogCamColors.RecordRed,
+                            rimStrokeDp = 0.75f,
+                            textShadowAlpha = 0.22f,
+                        )
+                    }
+                }
+
                 if (BuildConfig.DEBUG) {
-                    val perfMetrics by viewModel.debugPerfMetrics.collectAsStateWithLifecycle()
-                    DebugPerfPanel(
-                        metrics = perfMetrics,
+                    DebugPerfOverlayHost(
+                        viewModel = viewModel,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(top = 34.dp, end = 86.dp),
@@ -329,4 +367,16 @@ fun LogCamScreen(
             )
         }
     }
+}
+
+@Composable
+private fun DebugPerfOverlayHost(
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val perfMetrics by viewModel.debugPerfMetrics.collectAsStateWithLifecycle()
+    DebugPerfPanel(
+        metrics = perfMetrics,
+        modifier = modifier,
+    )
 }
