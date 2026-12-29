@@ -18,6 +18,7 @@ import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingAspectRatio
 import com.example.logcam.domain.model.RecordingPhase
 import com.example.logcam.domain.model.RecordingStatus
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoCodec
 import com.example.logcam.domain.model.VideoProfileCapability
 import com.example.logcam.domain.model.VideoProfileKey
@@ -66,6 +67,7 @@ class CameraViewModelTest {
         override val effectiveLogEnabled = MutableStateFlow(true)
         override val isTapFocusLocked = MutableStateFlow(false)
         override val perfMetrics = MutableStateFlow(DebugPerfMetrics())
+        override val thermalState = MutableStateFlow(ThermalState.NORMAL)
 
         var lastLogEnabled: Boolean = true
         var lastLogStrength: Float = 0.5f
@@ -687,5 +689,41 @@ class CameraViewModelTest {
         assertEquals(10.2f, merged.uiAvgFrameMs, 0.001f)
         assertEquals(15.8f, merged.uiP95FrameMs, 0.001f)
         assertEquals(120, merged.uiTotalFrames)
+    }
+
+    @Test
+    fun `slider throttling dispatches final release value cleanly and thermal step-down switches to 1080p30`() = runTest {
+        val repo = FakeCameraRepository().apply {
+            activeCapabilities.value = backCaps
+        }
+        val storage = FakeSettingsRepository()
+        val vm = CameraViewModel(repo, storage)
+        advanceUntilIdle()
+
+        // Rapid drag sequence commits latest UI state right away and flushes final value on commitLogStrength.
+        vm.setLogStrength(0.2f)
+        vm.setLogStrength(0.6f)
+        vm.setLogStrength(0.85f)
+        assertEquals(0.85f, vm.uiState.value.settings.logStrength, 0.001f)
+
+        vm.commitLogStrength()
+        assertEquals(0.85f, repo.lastLogStrength, 0.001f)
+
+        // Rapid manual zoom drag flushes cleanly on commitManualZoom.
+        vm.setManualZoomRatio(2.5f)
+        vm.setManualZoomRatio(3.8f)
+        assertEquals(3.8f, vm.uiState.value.settings.zoomRatio, 0.001f)
+        vm.commitManualZoom()
+        assertEquals(3.8f, repo.lastZoomRatio, 0.001f)
+
+        // Thermal state warning and user-triggered cooler profile switch
+        repo.thermalState.value = ThermalState.SEVERE
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.thermalState.shouldWarnUser)
+
+        vm.switchToCoolerProfile()
+        advanceUntilIdle()
+        assertEquals(VideoProfileKey.FHD_1080_30, vm.uiState.value.settings.preferredVideoProfile)
+        assertEquals(VideoProfileKey.FHD_1080_30, repo.lastVideoProfile)
     }
 }

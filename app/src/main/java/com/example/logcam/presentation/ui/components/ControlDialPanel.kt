@@ -48,6 +48,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.logcam.data.camera.CameraTimingHelper
 import com.example.logcam.data.camera.ZoomHelper
 import com.example.logcam.domain.model.ExposureMode
 import com.example.logcam.domain.model.FocusMode
@@ -70,15 +71,18 @@ fun ControlDialPanel(
     onAspectRatioSelect: (RecordingAspectRatio) -> Unit,
     onVideoProfileSelect: (VideoProfileKey) -> Unit,
     onLogStrengthChange: (Float) -> Unit,
+    onLogStrengthFinished: () -> Unit = {},
     onResetLogStrength: () -> Unit,
     onExposureModeChange: (ExposureMode) -> Unit,
     onIsoChange: (Int) -> Unit,
     onShutterNsChange: (Long) -> Unit,
     onFocusModeChange: (FocusMode) -> Unit,
     onFocusDistanceChange: (Float) -> Unit,
+    onManualControlsFinished: () -> Unit = {},
     onUnlockTapFocus: () -> Unit,
     onZoomPresetSelect: (Float) -> Unit,
     onManualZoomChange: (Float) -> Unit,
+    onManualZoomFinished: () -> Unit = {},
     onToggleCompatibilityFallback: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -125,6 +129,7 @@ fun ControlDialPanel(
                         logEnabled = uiState.settings.logEnabled,
                         locked = uiState.isRecording,
                         onChanged = onLogStrengthChange,
+                        onFinished = onLogStrengthFinished,
                         onReset = onResetLogStrength,
                         onClose = onClose,
                     )
@@ -134,6 +139,7 @@ fun ControlDialPanel(
                         onModeChange = onExposureModeChange,
                         onIsoChange = onIsoChange,
                         onShutterNsChange = onShutterNsChange,
+                        onSliderFinished = onManualControlsFinished,
                         onClose = onClose,
                     )
 
@@ -141,6 +147,7 @@ fun ControlDialPanel(
                         uiState = uiState,
                         onFocusModeChange = onFocusModeChange,
                         onFocusDistanceChange = onFocusDistanceChange,
+                        onSliderFinished = onManualControlsFinished,
                         onUnlockTapFocus = onUnlockTapFocus,
                         onClose = onClose,
                     )
@@ -149,6 +156,7 @@ fun ControlDialPanel(
                         uiState = uiState,
                         onZoomPresetSelect = onZoomPresetSelect,
                         onManualZoomChange = onManualZoomChange,
+                        onManualZoomFinished = onManualZoomFinished,
                         onClose = onClose,
                     )
 
@@ -288,6 +296,7 @@ private fun LogStrengthDial(
     logEnabled: Boolean,
     locked: Boolean,
     onChanged: (Float) -> Unit,
+    onFinished: () -> Unit,
     onReset: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -308,6 +317,7 @@ private fun LogStrengthDial(
         steps = 99,
         enabled = !locked,
         onValueChange = onChanged,
+        onValueChangeFinished = onFinished,
     )
 }
 
@@ -317,17 +327,25 @@ private fun ExposureDial(
     onModeChange: (ExposureMode) -> Unit,
     onIsoChange: (Int) -> Unit,
     onShutterNsChange: (Long) -> Unit,
+    onSliderFinished: () -> Unit,
     onClose: () -> Unit,
 ) {
     val caps = uiState.activeCapabilities
     val manual = uiState.settings.manualControls
     val isoRange = caps?.isoRange
     val expRange = caps?.exposureTimeRangeNs
+    val targetFps = uiState.activeVideoProfile?.fps ?: uiState.settings.preferredVideoProfile.fps
+    val maxShutterNs = CameraTimingHelper.maxExposureNsForFps(targetFps)
     val isoStops = remember(isoRange) {
         if (isoRange != null) ManualStopUtils.buildIsoStops(isoRange) else emptyList()
     }
-    val shutterStops = remember(expRange) {
-        if (expRange != null) ManualStopUtils.buildShutterStops(expRange) else emptyList()
+    val shutterStops = remember(expRange, maxShutterNs) {
+        if (expRange != null) {
+            val cappedMax = maxOf(expRange.first, minOf(expRange.last, maxShutterNs))
+            ManualStopUtils.buildShutterStops(expRange.first..cappedMax)
+        } else {
+            emptyList()
+        }
     }
 
     val activeIso = manual.iso ?: uiState.telemetry.iso ?: ManualControls.DEFAULT_ISO
@@ -399,6 +417,7 @@ private fun ExposureDial(
                     onValueChange = { idx ->
                         onIsoChange(isoStops[idx.roundToInt().coerceIn(0, isoStops.lastIndex)])
                     },
+                    onValueChangeFinished = onSliderFinished,
                 )
             }
         }
@@ -426,6 +445,7 @@ private fun ExposureDial(
                     onValueChange = { idx ->
                         onShutterNsChange(shutterStops[idx.roundToInt().coerceIn(0, shutterStops.lastIndex)])
                     },
+                    onValueChangeFinished = onSliderFinished,
                 )
             }
         }
@@ -437,6 +457,7 @@ private fun FocusDial(
     uiState: CameraUiState,
     onFocusModeChange: (FocusMode) -> Unit,
     onFocusDistanceChange: (Float) -> Unit,
+    onSliderFinished: () -> Unit,
     onUnlockTapFocus: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -524,6 +545,7 @@ private fun FocusDial(
                     onValueChange = { pos ->
                         onFocusDistanceChange((pos.coerceIn(0f, 1f) * maxDist).coerceIn(0f, maxDist))
                     },
+                    onValueChangeFinished = onSliderFinished,
                 )
             }
             Text(
@@ -541,6 +563,7 @@ private fun ZoomDial(
     uiState: CameraUiState,
     onZoomPresetSelect: (Float) -> Unit,
     onManualZoomChange: (Float) -> Unit,
+    onManualZoomFinished: () -> Unit,
     onClose: () -> Unit,
 ) {
     val caps = uiState.activeCapabilities ?: return
@@ -618,6 +641,7 @@ private fun ZoomDial(
                     )
                     onManualZoomChange(ratio)
                 },
+                onValueChangeFinished = onManualZoomFinished,
             )
         }
         Text(
@@ -795,10 +819,12 @@ private fun DialSlider(
     steps: Int,
     enabled: Boolean,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (() -> Unit)? = null,
 ) {
     Slider(
         value = value,
         onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
         valueRange = valueRange,
         steps = steps,
         enabled = enabled,

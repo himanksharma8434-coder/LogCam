@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.logcam.core.error.AppFailure
 import com.example.logcam.core.error.FailureFallbackAction
+import com.example.logcam.data.camera.CameraTimingHelper
 import com.example.logcam.data.camera.ZoomHelper
 import com.example.logcam.domain.model.CameraFacing
 import com.example.logcam.domain.model.CameraSettings
@@ -14,6 +15,7 @@ import com.example.logcam.domain.model.FocusMode
 import com.example.logcam.domain.model.ManualControls
 import com.example.logcam.domain.model.RecordingAspectRatio
 import com.example.logcam.domain.model.RecordingPhase
+import com.example.logcam.domain.model.ThermalState
 import com.example.logcam.domain.model.VideoProfileKey
 import com.example.logcam.domain.repository.CameraRepository
 import com.example.logcam.domain.repository.SettingsRepository
@@ -44,6 +46,20 @@ class CameraViewModel(
     private var lastShownSavedName: String? = null
     private var bannerClearJob: Job? = null
     private var tapReticleJob: Job? = null
+
+    private var lastLogDispatchMs: Long = Long.MIN_VALUE / 2
+    private var pendingLogJob: Job? = null
+    private var pendingLogSettings: Pair<Boolean, Float>? = null
+
+    private var lastManualDispatchMs: Long = Long.MIN_VALUE / 2
+    private var pendingManualJob: Job? = null
+    private var pendingManualControls: ManualControls? = null
+
+    private var lastZoomDispatchMs: Long = Long.MIN_VALUE / 2
+    private var pendingZoomJob: Job? = null
+    private var pendingZoomRatio: Float? = null
+
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     init {
         cameraRepository.lifecycleState
@@ -155,6 +171,10 @@ class CameraViewModel(
                 }
             }
             .launchIn(viewModelScope)
+
+        cameraRepository.thermalState
+            .onEach { thermal -> _uiState.update { it.copy(thermalState = thermal) } }
+            .launchIn(viewModelScope)
     }
 
     fun updateUiFrameStats(stats: UiFrameStats) {
@@ -214,7 +234,14 @@ class CameraViewModel(
     }
 
     fun onAppPaused() {
+        flushAllPendingSliders()
         cameraRepository.pause()
+    }
+
+    private fun flushAllPendingSliders() {
+        commitLogStrength()
+        commitManualControls()
+        commitManualZoom()
     }
 
     fun onAppResumed() {
@@ -293,6 +320,7 @@ class CameraViewModel(
     fun toggleRecording(requestAudioPermission: () -> Unit) {
         val state = _uiState.value
         if (state.isRecordTransitionBusy) return
+        flushAllPendingSliders()
 
         if (state.isRecording) {
             cameraRepository.stopRecording()
@@ -366,11 +394,54 @@ class CameraViewModel(
         val clamped = strength.coerceIn(0f, 1f)
         val next = state.settings.copy(logEnabled = true, logStrength = clamped)
         _uiState.update { it.copy(settings = next) }
-        settingsRepository.save(next)
-        cameraRepository.updateLogSettings(enabled = true, strength = clamped)
+        dispatchLogThrottled(enabled = true, strength = clamped)
     }
 
-    fun resetLogStrength() = setLogStrength(CameraSettings.DEFAULT_STRENGTH)
+    fun commitLogStrength() {
+        val pending = pendingLogSettings ?: return
+        pendingLogJob?.cancel()
+        pendingLogJob = null
+        pendingLogSettings = null
+        lastLogDispatchMs = monotonicMs()
+        settingsRepository.save(_uiState.value.settings)
+        cameraRepository.updateLogSettings(pending.first, pending.second)
+    }
+
+    private fun dispatchLogThrottled(enabled: Boolean, strength: Float) {
+        pendingLogSettings = enabled to strength
+        val now = monotonicMs()
+        if (now - lastLogDispatchMs >= SLIDER_DISPATCH_INTERVAL_MS) {
+            pendingLogJob?.cancel()
+            pendingLogJob = null
+            pendingLogSettings = null
+            lastLogDispatchMs = now
+            settingsRepository.save(_uiState.value.settings)
+            cameraRepository.updateLogSettings(enabled, strength)
+            return
+        }
+        if (pendingLogJob?.isActive == true) return
+        pendingLogJob = viewModelScope.launch {
+            delay(SLIDER_DISPATCH_INTERVAL_MS)
+            val flush = pendingLogSettings ?: return@launch
+            pendingLogSettings = null
+            lastLogDispatchMs = monotonicMs()
+            settingsRepository.save(_uiState.value.settings)
+            cameraRepository.updateLogSettings(flush.first, flush.second)
+        }
+    }
+
+    fun resetLogStrength() {
+        val state = _uiState.value
+        if (state.isRecording || state.isRecordTransitionBusy) return
+        val next = state.settings.copy(logEnabled = true, logStrength = CameraSettings.DEFAULT_STRENGTH)
+        _uiState.update { it.copy(settings = next) }
+        pendingLogJob?.cancel()
+        pendingLogJob = null
+        pendingLogSettings = null
+        lastLogDispatchMs = monotonicMs()
+        settingsRepository.save(next)
+        cameraRepository.updateLogSettings(enabled = true, strength = CameraSettings.DEFAULT_STRENGTH)
+    }
 
     fun selectVideoProfile(profile: VideoProfileKey) {
         val state = _uiState.value
@@ -383,6 +454,17 @@ class CameraViewModel(
         _uiState.update { it.copy(settings = next) }
         settingsRepository.save(next)
         cameraRepository.updateVideoProfile(profile)
+    }
+
+    fun switchToCoolerProfile() {
+        val state = _uiState.value
+        if (state.isRecording || state.isRecordTransitionBusy) return
+        val caps = state.activeCapabilities ?: return
+        val cooler = caps.profileFor(VideoProfileKey.FHD_1080_30)
+            ?: caps.recommendedFallbackProfile(VideoProfileKey.FHD_1080_30)
+            ?: return
+        selectVideoProfile(cooler.key)
+        showSavedBanner("Switched to cooler ${cooler.label} profile")
     }
 
     fun selectAspectRatio(aspectRatio: RecordingAspectRatio) {
@@ -461,6 +543,16 @@ class CameraViewModel(
         updateZoomTarget(zoomRatio = next, animate = false)
     }
 
+    fun commitManualZoom() {
+        val target = pendingZoomRatio ?: return
+        pendingZoomJob?.cancel()
+        pendingZoomJob = null
+        pendingZoomRatio = null
+        lastZoomDispatchMs = monotonicMs()
+        settingsRepository.save(_uiState.value.settings)
+        cameraRepository.setZoomRatio(target, animate = false)
+    }
+
     private fun updateZoomTarget(zoomRatio: Float, animate: Boolean) {
         val state = _uiState.value
         val caps = state.activeCapabilities ?: return
@@ -472,8 +564,37 @@ class CameraViewModel(
         val targetZoom = ZoomHelper.clampZoomRatio(zoomRatio, caps.minZoomRatio..maxAllowedZoom)
         val nextSettings = state.settings.copy(zoomRatio = targetZoom)
         _uiState.update { it.copy(settings = nextSettings) }
-        settingsRepository.save(nextSettings)
-        cameraRepository.setZoomRatio(targetZoom, animate = animate)
+
+        if (animate) {
+            pendingZoomJob?.cancel()
+            pendingZoomJob = null
+            pendingZoomRatio = null
+            lastZoomDispatchMs = monotonicMs()
+            settingsRepository.save(nextSettings)
+            cameraRepository.setZoomRatio(targetZoom, animate = true)
+            return
+        }
+
+        pendingZoomRatio = targetZoom
+        val now = monotonicMs()
+        if (now - lastZoomDispatchMs >= SLIDER_DISPATCH_INTERVAL_MS) {
+            pendingZoomJob?.cancel()
+            pendingZoomJob = null
+            pendingZoomRatio = null
+            lastZoomDispatchMs = now
+            settingsRepository.save(nextSettings)
+            cameraRepository.setZoomRatio(targetZoom, animate = false)
+            return
+        }
+        if (pendingZoomJob?.isActive == true) return
+        pendingZoomJob = viewModelScope.launch {
+            delay(SLIDER_DISPATCH_INTERVAL_MS)
+            val flushZoom = pendingZoomRatio ?: return@launch
+            pendingZoomRatio = null
+            lastZoomDispatchMs = monotonicMs()
+            settingsRepository.save(_uiState.value.settings)
+            cameraRepository.setZoomRatio(flushZoom, animate = false)
+        }
     }
 
     fun setExposureMode(mode: ExposureMode) {
@@ -498,11 +619,15 @@ class CameraViewModel(
             current.iso
         }
 
+        val targetFps = state.activeVideoProfile?.fps ?: state.settings.preferredVideoProfile.fps
+        val maxFrameExpNs = CameraTimingHelper.maxExposureNsForFps(targetFps)
+        val allowedExpRange = expRange?.let { it.first..maxOf(it.first, minOf(it.last, maxFrameExpNs)) }
+
         val seededExp = if (switchingToManual) {
             val baseExp = state.telemetry.exposureTimeNs ?: current.exposureTimeNs
-            if (expRange != null) baseExp.coerceIn(expRange.first, expRange.last) else baseExp
+            if (allowedExpRange != null) baseExp.coerceIn(allowedExpRange.first, allowedExpRange.last) else baseExp.coerceAtMost(maxFrameExpNs)
         } else {
-            if (expRange != null) current.exposureTimeNs.coerceIn(expRange.first, expRange.last) else current.exposureTimeNs
+            if (allowedExpRange != null) current.exposureTimeNs.coerceIn(allowedExpRange.first, allowedExpRange.last) else current.exposureTimeNs.coerceAtMost(maxFrameExpNs)
         }
 
         applyManualControls(
@@ -510,7 +635,8 @@ class CameraViewModel(
                 aeMode = normalizedMode,
                 iso = seededIso,
                 exposureTimeNs = seededExp,
-            )
+            ),
+            immediate = true,
         )
     }
 
@@ -522,12 +648,16 @@ class CameraViewModel(
         val expRange = caps?.exposureTimeRangeNs
         val current = state.settings.manualControls
 
+        val targetFps = state.activeVideoProfile?.fps ?: state.settings.preferredVideoProfile.fps
+        val maxFrameExpNs = CameraTimingHelper.maxExposureNsForFps(targetFps)
+        val allowedExpRange = expRange?.let { it.first..maxOf(it.first, minOf(it.last, maxFrameExpNs)) }
+
         val clampedIso = if (isoRange != null) iso.coerceIn(isoRange.first, isoRange.last) else iso
         val seededExp = if (current.aeMode != ExposureMode.MANUAL) {
             val baseExp = state.telemetry.exposureTimeNs ?: current.exposureTimeNs
-            if (expRange != null) baseExp.coerceIn(expRange.first, expRange.last) else baseExp
+            if (allowedExpRange != null) baseExp.coerceIn(allowedExpRange.first, allowedExpRange.last) else baseExp.coerceAtMost(maxFrameExpNs)
         } else {
-            current.exposureTimeNs
+            if (allowedExpRange != null) current.exposureTimeNs.coerceIn(allowedExpRange.first, allowedExpRange.last) else current.exposureTimeNs.coerceAtMost(maxFrameExpNs)
         }
 
         applyManualControls(
@@ -547,7 +677,15 @@ class CameraViewModel(
         val expRange = caps?.exposureTimeRangeNs
         val current = state.settings.manualControls
 
-        val clampedExp = if (expRange != null) exposureNs.coerceIn(expRange.first, expRange.last) else exposureNs
+        val targetFps = state.activeVideoProfile?.fps ?: state.settings.preferredVideoProfile.fps
+        val maxFrameExpNs = CameraTimingHelper.maxExposureNsForFps(targetFps)
+        val allowedExpRange = expRange?.let { it.first..maxOf(it.first, minOf(it.last, maxFrameExpNs)) }
+
+        val clampedExp = if (allowedExpRange != null) {
+            exposureNs.coerceIn(allowedExpRange.first, allowedExpRange.last)
+        } else {
+            exposureNs.coerceAtMost(maxFrameExpNs)
+        }
         val seededIso = if (current.aeMode != ExposureMode.MANUAL) {
             val baseIso = state.telemetry.iso ?: current.iso ?: ManualControls.DEFAULT_ISO
             if (isoRange != null) baseIso.coerceIn(isoRange.first, isoRange.last) else baseIso
@@ -585,7 +723,10 @@ class CameraViewModel(
             tapReticleJob?.cancel()
             _uiState.update { it.copy(tapFocusNormalized = null, isTapFocusLocked = false) }
         }
-        applyManualControls(current.copy(afMode = normalizedMode, focusDistance = seededFocus))
+        applyManualControls(
+            current.copy(afMode = normalizedMode, focusDistance = seededFocus),
+            immediate = true,
+        )
     }
 
     fun onTapToFocus(normX: Float, normY: Float) {
@@ -626,11 +767,50 @@ class CameraViewModel(
         applyManualControls(current.copy(afMode = FocusMode.MANUAL, focusDistance = clamped))
     }
 
-    private fun applyManualControls(controls: ManualControls) {
+    fun commitManualControls() {
+        val pending = pendingManualControls ?: return
+        pendingManualJob?.cancel()
+        pendingManualJob = null
+        pendingManualControls = null
+        lastManualDispatchMs = monotonicMs()
+        settingsRepository.save(_uiState.value.settings)
+        cameraRepository.updateManualControls(pending)
+    }
+
+    private fun applyManualControls(controls: ManualControls, immediate: Boolean = false) {
         val nextSettings = _uiState.value.settings.copy(manualControls = controls)
         _uiState.update { it.copy(settings = nextSettings) }
-        settingsRepository.save(nextSettings)
-        cameraRepository.updateManualControls(controls)
+
+        if (immediate) {
+            pendingManualJob?.cancel()
+            pendingManualJob = null
+            pendingManualControls = null
+            lastManualDispatchMs = monotonicMs()
+            settingsRepository.save(nextSettings)
+            cameraRepository.updateManualControls(controls)
+            return
+        }
+
+        pendingManualControls = controls
+        val now = monotonicMs()
+        if (now - lastManualDispatchMs >= SLIDER_DISPATCH_INTERVAL_MS) {
+            pendingManualJob?.cancel()
+            pendingManualJob = null
+            pendingManualControls = null
+            lastManualDispatchMs = now
+            settingsRepository.save(nextSettings)
+            cameraRepository.updateManualControls(controls)
+            return
+        }
+        if (pendingManualJob?.isActive == true) return
+        pendingManualJob = viewModelScope.launch {
+            delay(SLIDER_DISPATCH_INTERVAL_MS)
+            val flush = pendingManualControls ?: return@launch
+            pendingManualControls = null
+            lastManualDispatchMs = monotonicMs()
+            settingsRepository.save(_uiState.value.settings)
+            cameraRepository.updateManualControls(flush)
+        }
     }
 
     private fun showSavedBanner(text: String) {
@@ -656,7 +836,14 @@ class CameraViewModel(
     }
 
     override fun onCleared() {
+        pendingLogJob?.cancel()
+        pendingManualJob?.cancel()
+        pendingZoomJob?.cancel()
         cameraRepository.release()
         super.onCleared()
+    }
+
+    private companion object {
+        const val SLIDER_DISPATCH_INTERVAL_MS = 66L // ~15 updates/sec max during slider drags
     }
 }
