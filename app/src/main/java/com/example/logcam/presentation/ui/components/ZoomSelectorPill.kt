@@ -86,6 +86,7 @@ fun ZoomSelectorPill(
     onOpenZoomWheel: () -> Unit = {},
     onCloseZoomWheel: () -> Unit = {},
     onScrubZoomBy: (dragDeltaPx: Float, wheelSpanPx: Float) -> Unit = { _, _ -> },
+    onScrubZoomFinished: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val caps = uiState.activeCapabilities ?: return
@@ -178,7 +179,7 @@ fun ZoomSelectorPill(
                 },
                 onDragActiveChange = { dragging ->
                     activeFingerScrubbing = dragging
-                    if (dragging) interactionNonce++
+                    if (dragging) interactionNonce++ else onScrubZoomFinished()
                 },
                 onInteractionTick = { interactionNonce++ },
                 onClose = onCloseZoomWheel,
@@ -239,7 +240,7 @@ fun ZoomSelectorPill(
                     onScrubZoomBy = onScrubZoomBy,
                     onDragActiveChange = { dragging ->
                         activeFingerScrubbing = dragging
-                        if (dragging) interactionNonce++
+                        if (dragging) interactionNonce++ else onScrubZoomFinished()
                     },
                     onInteractionTick = { interactionNonce++ },
                 )
@@ -258,7 +259,7 @@ fun ZoomSelectorPill(
                     onScrubZoomBy = onScrubZoomBy,
                     onDragActiveChange = { dragging ->
                         activeFingerScrubbing = dragging
-                        if (dragging) interactionNonce++
+                        if (dragging) interactionNonce++ else onScrubZoomFinished()
                     },
                     onInteractionTick = { interactionNonce++ },
                 )
@@ -292,6 +293,29 @@ private fun ZoomWheelDrum(
     val currentOnInteractionTick by rememberUpdatedState(onInteractionTick)
     val currentAppliedZoom by rememberUpdatedState(appliedZoomRatio)
     val currentTicks by rememberUpdatedState(ticks)
+
+    val labelLayouts = remember(ticks, textMeasurer) {
+        ticks.mapIndexedNotNull { idx, tick ->
+            val label = tick.label ?: return@mapIndexedNotNull null
+            val normal = textMeasurer.measure(
+                text = label,
+                style = TextStyle(
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
+            val near = textMeasurer.measure(
+                text = label,
+                style = TextStyle(
+                    color = LogCamColors.AmberBright,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+            )
+            idx to (normal to near)
+        }.toMap()
+    }
 
     Column(
         modifier = modifier
@@ -461,7 +485,7 @@ private fun ZoomWheelDrum(
                 val majorTickWidth = 22.dp.toPx()
                 val minorTickWidth = 11.dp.toPx()
 
-                for (tick in ticks) {
+                for ((idx, tick) in ticks.withIndex()) {
                     val tickFraction = ZoomHelper.zoomRatioToSliderFraction(
                         tick.ratio,
                         minZoom,
@@ -489,25 +513,15 @@ private fun ZoomWheelDrum(
                         cap = StrokeCap.Round,
                     )
 
-                    val label = tick.label
-                    if (label != null) {
-                        val measured = textMeasurer.measure(
-                            text = label,
-                            style = TextStyle(
-                                color = if (isNearNeedle) {
-                                    LogCamColors.AmberBright.copy(alpha = alpha)
-                                } else {
-                                    Color.White.copy(alpha = 0.90f * alpha)
-                                },
-                                fontSize = if (isNearNeedle) 12.sp else 11.sp,
-                                fontWeight = if (isNearNeedle) FontWeight.Bold else FontWeight.SemiBold,
-                            ),
-                        )
+                    val pair = labelLayouts[idx]
+                    if (pair != null) {
+                        val measured = if (isNearNeedle) pair.second else pair.first
                         val labelY = y - measured.size.height * 0.5f
                         if (labelY >= -measured.size.height && labelY <= size.height) {
                             drawText(
                                 textLayoutResult = measured,
                                 topLeft = Offset(10.dp.toPx(), labelY),
+                                alpha = if (isNearNeedle) alpha else 0.90f * alpha,
                             )
                         }
                     }

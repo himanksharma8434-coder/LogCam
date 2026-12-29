@@ -253,7 +253,9 @@ fun CameraPreviewSurface(
             val boxHpx = with(density) { maxHeight.toPx() }
 
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(),
                 factory = { ctx ->
                     TextureView(ctx).apply {
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
